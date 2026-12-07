@@ -1,9 +1,9 @@
 import os
 import re
 import io
+import html as html_lib
 import json
 import asyncio
-import xml.etree.ElementTree as ET
 from urllib.parse import quote
 import aiohttp
 import aiosqlite
@@ -20,6 +20,7 @@ from data import (
     HUB_BANNER,
 )
 from card_renderer import (
+    ensure_cyrillic_fonts,
     render_build_card,
     render_roster_card,
     render_relic_card,
@@ -82,13 +83,16 @@ async def fetch_steam_friends(steam64: int) -> tuple[list[int], str | None]:
     """
     Получает список SteamID64 друзей из профиля Steam:
     1) Через официальный ISteamUser/GetFriendList (если задан STEAM_API_KEY)
-    2) Через публичный XML-профиль Steam Community (без ключа, если список друзей открыт)
+    2) Через публичную HTML-страницу друзей Steam Community (работает без ключа при открытом списке друзей)
     """
     if not steam64 or steam64 <= STEAM_OFFSET:
         return [], "Не указан корректный SteamID64."
 
     timeout = aiohttp.ClientTimeout(total=12)
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; BalaganBot/1.0)"}
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+        "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+    }
 
     async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
         if STEAM_API_KEY:
@@ -108,45 +112,49 @@ async def fetch_steam_friends(steam64: int) -> tuple[list[int], str | None]:
             except Exception:
                 pass
 
-        xml_url = f"https://steamcommunity.com/profiles/{steam64}/friends/?xml=1"
+        # Публичная HTML-страница друзей Steam Community (без ?xml=1, так как Steam отдает там HTML)
+        friends_url = f"https://steamcommunity.com/profiles/{steam64}/friends/"
         try:
-            async with session.get(xml_url) as resp:
+            async with session.get(friends_url, allow_redirects=True) as resp:
                 if resp.status != 200:
                     return [], f"Steam вернул статус {resp.status} при чтении списка друзей."
-                xml_text = await resp.text()
+                page_html = await resp.text()
         except Exception as e:
             return [], f"Не удалось подключиться к Steam: {e}"
 
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError:
-        return [], "Не удалось разобрать ответ Steam (возможно, профиль временно недоступен)."
-
-    err_node = root.find("error")
-    if err_node is not None and err_node.text:
-        return [], "Список друзей в Steam скрыт. Открой его в настройках приватности Steam («Мои друзья» → «Открытый»)."
-
+    # Извлекаем SteamID64 из карточек друзей data-steamid="7656119..."
+    raw_ids = re.findall(r'data-steamid="(7656119\d{10})"', page_html)
+    seen: set[int] = set()
     friends_ids: list[int] = []
-    for f_node in root.findall("./friends/friend"):
-        if f_node.text and f_node.text.strip().isdigit():
-            friends_ids.append(int(f_node.text.strip()))
+    for sid_str in raw_ids:
+        sid = int(sid_str)
+        if sid != steam64 and sid not in seen:
+            seen.add(sid)
+            friends_ids.append(sid)
 
     if not friends_ids:
-        return [], "Список друзей в Steam пуст или скрыт настройками приватности."
+        lower_html = page_html.lower()
+        if (
+            "profile_private_info" in lower_html
+            or "friend list is private" in lower_html
+            or "список друзей этого пользователя скрыт" in lower_html
+            or "этот профиль скрыт" in lower_html
+        ):
+            return [], "Список друзей в Steam скрыт. Открой его в настройках приватности Steam («Мои друзья» -> «Открытый»)."
+        return [], "В Steam не найдено открытых друзей (проверь, что «Мои друзья» открыты в приватности Steam)."
 
     return friends_ids, None
 
 
 async def fetch_steam_persona_fallback(session: aiohttp.ClientSession, steam64: int) -> str | None:
-    """Резервное получение ника из публичного XML профиля Steam."""
+    """Резервное получение ника из HTML-профиля Steam, если OpenDota его не отдал."""
     try:
-        async with session.get(f"https://steamcommunity.com/profiles/{steam64}/?xml=1") as resp:
+        async with session.get(f"https://steamcommunity.com/profiles/{steam64}/") as resp:
             if resp.status == 200:
                 text = await resp.text()
-                root = ET.fromstring(text)
-                steam_id_node = root.find("steamID")
-                if steam_id_node is not None and steam_id_node.text:
-                    return steam_id_node.text.strip()
+                m = re.search(r'<span class="actual_persona_name">([^<]+)</span>', text)
+                if m:
+                    return html_lib.unescape(m.group(1)).strip()
     except Exception:
         pass
     return None
@@ -246,8 +254,8 @@ async def sync_steam_friends_who_played(owner_steam64: int) -> tuple[list[str], 
     if err:
         return [], err
 
-    targets = friend_steam64_list[:60]
-    sem = asyncio.Semaphore(6)
+    targets = friend_steam64_list[:100]
+    sem = asyncio.Semaphore(8)
     timeout = aiohttp.ClientTimeout(total=12)
 
     async def check_one_friend(session: aiohttp.ClientSession, f64: int):
@@ -1246,6 +1254,7 @@ class BalaganBot(discord.Client):
         self._tick_counter = 0
 
     async def setup_hook(self):
+        await ensure_cyrillic_fonts()
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute(
                 """
