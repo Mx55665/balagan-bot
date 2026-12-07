@@ -6,6 +6,8 @@ from PIL import Image, ImageDraw, ImageFont, ImageEnhance, ImageFilter
 
 from data import (
     HERO_BUILDS,
+    HERO_SOUVENIRS,
+    COMMON_SOUVENIRS,
     RELIC_RECIPES,
     DIFFICULTIES,
     ICON_SLUG_ALIASES,
@@ -35,6 +37,14 @@ FONT_URLS = {
         "https://cdn.jsdelivr.net/npm/dejavu-fonts-ttf@2.37.3/ttf/DejaVuSans-Bold.ttf",
         "https://raw.githubusercontent.com/dejavu-fonts/dejavu-fonts/master/ttf/DejaVuSans-Bold.ttf",
     ],
+}
+
+DIFF_ACCENT_COLORS = {
+    1: (148, 163, 184),
+    2: (56, 189, 248),
+    3: (34, 197, 94),
+    4: (192, 132, 252),
+    5: (245, 158, 11),
 }
 
 
@@ -129,7 +139,7 @@ def _make_fallback_icon(label: str, size: tuple[int, int], accent=(245, 158, 11)
     draw = ImageDraw.Draw(img)
     draw.rectangle([0, 0, w - 1, h - 1], outline=accent, width=2)
     abbr = "".join([part[0] for part in label.split()[:3]]).upper() or "?"
-    font = _get_font(max(10, int(h * 0.36)), bold=True)
+    font = _get_font(max(9, int(h * 0.36)), bold=True)
     bbox = draw.textbbox((0, 0), abbr, font=font)
     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
     draw.text(((w - tw) // 2, (h - th) // 2 - 1), abbr, fill=(240, 244, 255, 255), font=font)
@@ -270,6 +280,28 @@ def _fit_text(draw: ImageDraw.Draw, text: str, font, max_width: int) -> str:
     return trimmed + "..."
 
 
+def _wrap_text(draw: ImageDraw.Draw, text: str, font, max_width: int, max_lines: int = 2) -> list[str]:
+    words = text.split()
+    if not words:
+        return [""]
+    lines: list[str] = []
+    cur = words[0]
+    for w in words[1:]:
+        test = f"{cur} {w}"
+        if draw.textbbox((0, 0), test, font=font)[2] <= max_width:
+            cur = test
+        else:
+            lines.append(cur)
+            cur = w
+            if len(lines) == max_lines - 1:
+                break
+    remaining_idx = sum(len(l.split()) for l in lines)
+    tail = " ".join(words[remaining_idx:])
+    if tail:
+        lines.append(_fit_text(draw, tail, font, max_width))
+    return lines[:max_lines]
+
+
 def _tier_colors(tier: str, available: bool) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
     if not available:
         return (100, 116, 139), (51, 65, 85)
@@ -357,7 +389,6 @@ async def render_build_card(hero_key: str, mode: str = "meta_build", live_meta: 
 
     draw.rounded_rectangle([10, 10, W - 10, H - 10], radius=20, fill=(20, 24, 36, 255), outline=accent, width=2)
 
-    # Шапка героя
     hero_img = fetched["hero"]
     if not is_avail:
         hero_img = ImageEnhance.Color(hero_img).enhance(0.15)
@@ -380,14 +411,12 @@ async def render_build_card(hero_key: str, mode: str = "meta_build", live_meta: 
     else:
         _draw_strikethrough_text(draw, (204, 22), f"{hero['name'].upper()} (ГЛАВА 2)", f_title)
 
-    # Бейдж тира + винрейт
     tier_txt = f"{hero['tier']} • WR {hero_wr_str}" if is_avail else "ГЛАВА 2 • ЕЩЁ НЕ ДОСТУПЕН"
     tb = draw.textbbox((0, 0), tier_txt, font=f_badge)
     tw = tb[2] - tb[0] + 18
     draw.rounded_rectangle([204, 58, 204 + tw, 80], radius=8, fill=accent_dark, outline=accent, width=1)
     draw.text((213, 62), tier_txt, fill=(255, 255, 255, 255), font=f_badge)
 
-    # Бейдж доступности (FREE / 100 COGS)
     if is_avail:
         unlock_txt = "БЕСПЛАТНЫЙ" if hero.get("unlock") == "free" else "100 ШЕСТЕРЁНОК"
         u_col = (34, 197, 94) if hero.get("unlock") == "free" else (245, 158, 11)
@@ -404,7 +433,6 @@ async def render_build_card(hero_key: str, mode: str = "meta_build", live_meta: 
     mode_col = (245, 158, 11) if mode == "meta_build" else (56, 189, 248)
     draw.text((204, 90), mode_label, fill=mode_col, font=f_sub)
 
-    # --- БЛОК 1: 3 КЛЮЧЕВЫХ СЛОТА С PICK% И WR% ---
     draw.text((26, 134), "КЛЮЧЕВЫЕ СЛОТЫ (ЧАСТОТА ИСПОЛЬЗОВАНИЯ И ПОБЕДЫ)", fill=(248, 250, 252, 255), font=f_sec)
 
     card_w = 285
@@ -431,7 +459,6 @@ async def render_build_card(hero_key: str, mode: str = "meta_build", live_meta: 
         draw.text((cx + 132, cy + 70), p_str, fill=(125, 211, 252, 255), font=f_xs)
         draw.text((cx + 132, cy + 84), w_str, fill=w_col, font=f_xs)
 
-    # --- БЛОК 2: СБОРКА ПО РАУНДАМ С PICK% И WR% ПОД КАЖДОЙ ШМОТКОЙ ---
     draw.text((26, 286), "СБОРКА ПО РАУНДАМ (ПИКРЕЙТ / ВИНРЕЙТ ПРЕДМЕТА)", fill=(248, 250, 252, 255), font=f_sec)
 
     stage_widths = [258, 258, 344]
@@ -463,7 +490,6 @@ async def render_build_card(hero_key: str, mode: str = "meta_build", live_meta: 
             lw = lb[2] - lb[0]
             draw.text((ix + (slot_w - lw) // 2, iy + 62), fit_n, fill=(241, 245, 249, 255), font=f_sm_b)
 
-            # Под каждой шмоткой — Pick% и WR%
             p_str, w_str, w_col = _fmt_item_stats(item_stats, slug)
             draw.rounded_rectangle([ix - 6, iy + 82, ix + slot_w + 6, iy + 120], radius=7, fill=(16, 20, 30, 255), outline=(45, 55, 72, 255), width=1)
             pb = draw.textbbox((0, 0), p_str, font=f_xs)
@@ -477,14 +503,179 @@ async def render_build_card(hero_key: str, mode: str = "meta_build", live_meta: 
 
         cur_x += sw + 14
 
-    # Нижняя полоса: реликвии + источник онлайн-данных
     draw.rounded_rectangle([26, 548, W - 26, 594], radius=10, fill=(27, 33, 49, 255))
-    draw.text((40, 556), build["gadgets"], fill=(226, 232, 240, 255), font=f_sm)
+    draw.text((40, 556), _fit_text(draw, build["gadgets"], f_sm, W - 80), fill=(226, 232, 240, 255), font=f_sm)
     draw.text((40, 574), f"База данных: {source_label}", fill=(148, 163, 184, 255), font=f_xs)
 
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=True)
     return buf.getvalue()
+
+
+# ==============================================================================
+# 1.5. КАРТОЧКА ПЕРСОНАЛЬНОГО ТИР-ЛИСТА СУВЕНИРОВ (S / A / B + ОБЩИЙ ПУЛ)
+# ==============================================================================
+async def render_souvenirs_card(hero_key: str) -> bytes:
+    """Генерирует визуальную карточку тир-листа сувениров (S / A / B + общий пул) для выбранного героя."""
+    await ensure_cyrillic_fonts()
+    cache_id = f"souvenirs_{hero_key}"
+    if cache_id in _MEM_CARD_CACHE:
+        return _MEM_CARD_CACHE[cache_id]
+
+    hero = HERO_BUILDS[hero_key]
+    souv = HERO_SOUVENIRS[hero_key]
+    is_avail = hero.get("available", True)
+    hero_slug = hero.get("dota_slug") or hero_key
+
+    timeout = aiohttp.ClientTimeout(total=8)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        hero_img, ok = await get_dota_icon(session, "heroes", hero_slug, (156, 88), hero["name"])
+
+    W, H = 960, 660
+    accent, accent_dark = _tier_colors(hero["tier"], is_avail)
+    img = Image.new("RGBA", (W, H), (13, 16, 24, 255))
+    draw = ImageDraw.Draw(img)
+
+    draw.rounded_rectangle([10, 10, W - 10, H - 10], radius=20, fill=(20, 24, 36, 255), outline=accent, width=2)
+
+    # Шапка героя
+    h_ic = hero_img
+    if not is_avail:
+        h_ic = ImageEnhance.Color(h_ic).enhance(0.15)
+        h_ic = ImageEnhance.Brightness(h_ic).enhance(0.75)
+    h_ic = _round_corners(h_ic, 12)
+    draw.rounded_rectangle([24, 24, 186, 118], radius=14, fill=(10, 12, 18, 255), outline=accent, width=2)
+    img.paste(h_ic, (27, 27), h_ic)
+
+    f_title = _get_font(24, bold=True)
+    f_sub = _get_font(13, bold=False)
+    f_sec = _get_font(12, bold=True)
+    f_card_t = _get_font(14, bold=True)
+    f_card_s = _get_font(11, bold=False)
+    f_badge = _get_font(11, bold=True)
+    f_tier_lbl = _get_font(22, bold=True)
+    f_xs = _get_font(10, bold=True)
+
+    title_str = f"{hero['name'].upper()} — ТИР-ЛИСТ СУВЕНИРОВ"
+    if is_avail:
+        draw.text((204, 22), _fit_text(draw, title_str, f_title, W - 235), fill=(255, 255, 255, 255), font=f_title)
+    else:
+        _draw_strikethrough_text(draw, (204, 22), f"{hero['name'].upper()} (ГЛАВА 2 — СУВЕНИРЫ)", f_title)
+
+    # Бейдж силы / проходимости
+    delta_txt = souv.get("pass_delta", "")
+    db = draw.textbbox((0, 0), delta_txt, font=f_badge)
+    dw = db[2] - db[0] + 18
+    draw.rounded_rectangle([204, 56, 204 + dw, 78], radius=8, fill=accent_dark, outline=accent, width=1)
+    draw.text((213, 60), delta_txt, fill=(255, 255, 255, 255), font=f_badge)
+
+    draw.text(
+        (204, 88),
+        _fit_text(draw, f"Топ-билд: {souv['best_build']}", f_sub, W - 235),
+        fill=(245, 158, 11) if is_avail else (148, 163, 184),
+        font=f_sub,
+    )
+
+    if is_avail:
+        # 3 полосы тир-листа: S, A, B
+        tier_rows = [
+            ("S", "МАСТХЭВ / СТАРТ", souv["s_tier"], (245, 158, 11), (66, 32, 6), 134, 114),
+            ("A", "2-Й СЛОТ / АЛЬТ", souv["a_tier"], (56, 189, 248), (12, 46, 70), 258, 134),
+            ("B", "СИТУАТИВНЫЕ", souv["b_tier"], (167, 139, 250), (46, 24, 82), 402, 102),
+        ]
+
+        for t_code, t_sub, items_list, t_col, t_bg, ry, rh in tier_rows:
+            # Левая плашка тира (S / A / B)
+            draw.rounded_rectangle([24, ry, 108, ry + rh], radius=14, fill=t_bg, outline=t_col, width=2)
+            tb = draw.textbbox((0, 0), t_code, font=f_tier_lbl)
+            draw.text((24 + (84 - (tb[2] - tb[0])) // 2, ry + rh // 2 - 22), t_code, fill=t_col, font=f_tier_lbl)
+            sb = draw.textbbox((0, 0), t_sub.split("/")[0].strip(), font=f_xs)
+            draw.text((24 + (84 - (sb[2] - sb[0])) // 2, ry + rh // 2 + 10), t_sub.split("/")[0].strip(), fill=(226, 232, 240, 255), font=f_xs)
+
+            # Правый контейнер карточек сувениров
+            draw.rounded_rectangle([118, ry, W - 24, ry + rh], radius=14, fill=(24, 29, 43, 255), outline=(51, 65, 85, 255), width=1)
+
+            n = len(items_list)
+            if n == 0:
+                draw.text((136, ry + rh // 2 - 8), "Нет данных", fill=(148, 163, 184, 255), font=f_sub)
+                continue
+
+            pad = 10
+            area_x = 118 + pad
+            area_w = (W - 24 - pad) - area_x
+
+            # Если в A-Tier 4 элемента — раскладываем в 2×2 сетку, иначе в 1 строку
+            if n >= 4:
+                cols = 2
+                rows_cnt = (n + 1) // 2
+                gap_x, gap_y = 10, 8
+                cw = (area_w - gap_x) // cols
+                ch = (rh - 2 * pad - gap_y * (rows_cnt - 1)) // rows_cnt
+                for idx, (sname, snote) in enumerate(items_list[:4]):
+                    r_i, c_i = divmod(idx, cols)
+                    cx = area_x + c_i * (cw + gap_x)
+                    cy = ry + pad + r_i * (ch + gap_y)
+                    draw.rounded_rectangle([cx, cy, cx + cw, cy + ch], radius=10, fill=(30, 37, 54, 255), outline=t_col, width=1)
+                    draw.text((cx + 12, cy + 7), _fit_text(draw, sname, f_card_t, cw - 24), fill=(255, 255, 255, 255), font=f_card_t)
+                    draw.text((cx + 12, cy + 28), _fit_text(draw, snote, f_card_s, cw - 24), fill=(190, 204, 224, 255), font=f_card_s)
+            else:
+                gap_x = 10
+                cw = (area_w - gap_x * (n - 1)) // n
+                ch = rh - 2 * pad
+                for idx, (sname, snote) in enumerate(items_list):
+                    cx = area_x + idx * (cw + gap_x)
+                    cy = ry + pad
+                    draw.rounded_rectangle([cx, cy, cx + cw, cy + ch], radius=11, fill=(30, 37, 54, 255), outline=t_col, width=2 if t_code == "S" else 1)
+                    draw.text((cx + 14, cy + 10), _fit_text(draw, sname, f_card_t, cw - 28), fill=(254, 240, 138, 255) if t_code == "S" else (255, 255, 255, 255), font=f_card_t)
+                    lines = _wrap_text(draw, snote, f_card_s, cw - 28, max_lines=3 if ch >= 86 else 2)
+                    ly = cy + 34
+                    for ln in lines:
+                        draw.text((cx + 14, ly), ln, fill=(203, 213, 225, 255), font=f_card_s)
+                        ly += 16
+    else:
+        # Заглушка для 9 героев 2-й главы (без выдуманных сувениров!)
+        draw.rounded_rectangle([24, 146, W - 24, 492], radius=16, fill=(24, 29, 43, 255), outline=(71, 85, 105, 255), width=2)
+        m1 = "ГЕРОЙ ОТКРОЕТСЯ В ГЛАВЕ 2 («РИТУАЛ ПРИЗЫВА»)"
+        m2 = "Персональные сувениры и статистика побед появятся сразу после открытия героя в игре."
+        m3 = "Ниже показаны подходящие сувениры общего пула из лавки (3600–5200g):"
+        b1 = draw.textbbox((0, 0), m1, font=f_title)
+        b2 = draw.textbbox((0, 0), m2, font=f_sub)
+        b3 = draw.textbbox((0, 0), m3, font=f_sub)
+        draw.text(((W - (b1[2] - b1[0])) // 2, 250), m1, fill=(245, 158, 11, 255), font=f_title)
+        draw.text(((W - (b2[2] - b2[0])) // 2, 298), m2, fill=(203, 213, 225, 255), font=f_sub)
+        draw.text(((W - (b3[2] - b3[0])) // 2, 330), m3, fill=(148, 163, 184, 255), font=f_sub)
+
+    # Нижняя панель: топ-3 сувенира общего пула из лавки (с точной ценой и эффектом)
+    pool_y = 516
+    draw.rounded_rectangle([24, pool_y, W - 24, 636], radius=14, fill=(24, 30, 44, 255), outline=(71, 85, 105, 255), width=1)
+    draw.text((38, pool_y + 10), "ЛУЧШИЙ ОБЩИЙ ПУЛ В ЛАВКЕ (ЕСЛИ НЕ ЗАШЁЛ СВОЙ 2-Й СУВЕНИР)", fill=(245, 158, 11, 255), font=f_sec)
+
+    pool_keys = [k for k in souv.get("pool_tags", []) if k in COMMON_SOUVENIRS][:3]
+    if pool_keys:
+        p_gap = 12
+        pw = ((W - 48) - 24 - p_gap * (len(pool_keys) - 1)) // len(pool_keys)
+        for idx, pname in enumerate(pool_keys):
+            pinfo = COMMON_SOUVENIRS[pname]
+            px = 36 + idx * (pw + p_gap)
+            py = pool_y + 32
+            draw.rounded_rectangle([px, py, px + pw, pool_y + 108], radius=10, fill=(17, 22, 34, 255), outline=(56, 70, 94, 255), width=1)
+            cost_str = f"{pinfo['cost']}g"
+            cb = draw.textbbox((0, 0), cost_str, font=f_xs)
+            cw_cost = cb[2] - cb[0]
+            draw.text((px + 10, py + 8), _fit_text(draw, pname, f_card_t, pw - cw_cost - 26), fill=(125, 211, 252, 255), font=f_card_t)
+            draw.text((px + pw - cw_cost - 10, py + 10), cost_str, fill=(250, 204, 21, 255), font=f_xs)
+            eff_lines = _wrap_text(draw, pinfo["effect"], f_card_s, pw - 20, max_lines=2)
+            ey = py + 32
+            for ln in eff_lines:
+                draw.text((px + 10, ey), ln, fill=(203, 213, 225, 255), font=f_card_s)
+                ey += 16
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    data = buf.getvalue()
+    if ok:
+        _MEM_CARD_CACHE[cache_id] = data
+    return data
 
 
 # ==============================================================================
@@ -638,23 +829,18 @@ async def render_all_relics_card() -> bytes:
 
         draw.rounded_rectangle([rx, ry, rx + col_w, ry + row_h], radius=10, fill=(26, 31, 46, 255), outline=(48, 58, 82, 255), width=1)
 
-        # Номер
         draw.text((rx + 10, ry + 18), f"{r['num']:02d}", fill=(148, 163, 184, 255), font=f_num)
 
-        # Иконка реликвии
         res_ic = _round_corners(fetched[f"res_{key}"], 6)
         draw.rounded_rectangle([rx + 34, ry + 7, rx + 84, ry + 45], radius=7, outline=r_col, width=2)
         img.paste(res_ic, (rx + 35, ry + 8), res_ic)
 
-        # Название
         fit_nm = _fit_text(draw, r["name"], f_name, 160)
         draw.text((rx + 94, ry + 17), fit_nm, fill=(248, 250, 252, 255), font=f_name)
 
-        # Знак "="
         eq_x = rx + 260
         draw.text((eq_x, ry + 15), "=", fill=(148, 163, 184, 255), font=f_op)
 
-        # Компоненты
         ix = eq_x + 22
         for i_idx, (slug, _) in enumerate(r["ingredients"]):
             ing_ic = _round_corners(fetched[f"ing_{slug}"], 5)
@@ -665,7 +851,6 @@ async def render_all_relics_card() -> bytes:
                 draw.text((ix, ry + 15), "+", fill=(148, 163, 184, 255), font=f_op)
                 ix += 16
 
-        # Свиток + цена (если нужен)
         cost = r.get("recipe_cost", 0)
         if cost > 0:
             rec_ic = _round_corners(fetched["recipe"], 5)
@@ -791,7 +976,7 @@ async def render_relic_card(relic_key: str) -> bytes:
 
 
 # ==============================================================================
-# 5. КАРТОЧКА ПРОГРЕССА (20 ДОСТУПНЫХ ГЕРОЕВ + 9 СКРЫТЫХ 2-Й ГЛАВЫ)
+# 5. КАРТОЧКА ПРОГРЕССА (С УЧЁТОМ ВЫБРАННОЙ СЛОЖНОСТИ 1–5)
 # ==============================================================================
 async def render_progress_card(
     player_name: str,
@@ -800,10 +985,14 @@ async def render_progress_card(
     wins: int,
     matches: int,
     deaths: int,
+    view_diff: int | None = None,
 ) -> bytes:
     await ensure_cyrillic_fonts()
     avail_heroes = [(k, h) for k, h in HERO_BUILDS.items() if h.get("available", True)]
     hidden_heroes = [(k, h) for k, h in HERO_BUILDS.items() if not h.get("available", True)]
+
+    active_diff = max(1, min(5, int(view_diff if view_diff is not None else (max_diff or 1))))
+    accent = DIFF_ACCENT_COLORS.get(active_diff, (34, 197, 94))
 
     timeout = aiohttp.ClientTimeout(total=10)
     async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -818,7 +1007,7 @@ async def render_progress_card(
     W, H = 940, 646
     img = Image.new("RGBA", (W, H), (13, 16, 24, 255))
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle([10, 10, W - 10, H - 10], radius=20, fill=(20, 24, 36, 255), outline=(34, 197, 94, 255), width=2)
+    draw.rounded_rectangle([10, 10, W - 10, H - 10], radius=20, fill=(20, 24, 36, 255), outline=accent, width=2)
 
     f_title = _get_font(22, bold=True)
     f_sub = _get_font(14, bold=False)
@@ -830,23 +1019,24 @@ async def render_progress_card(
     done_cnt = len([1 for _, h in avail_heroes if h["name"] in done_set])
     pct = int((done_cnt / total) * 100) if total else 0
     wr = int((wins / matches) * 100) if matches > 0 else 0
-    diff_name = DIFFICULTIES.get(max_diff, "Клоун")
+    max_diff_name = DIFFICULTIES.get(max_diff, "Клоун")
+    active_diff_name = DIFFICULTIES.get(active_diff, "Клоун")
 
-    fit_player = _fit_text(draw, player_name.upper(), f_title, 510)
+    fit_player = _fit_text(draw, player_name.upper(), f_title, 490)
     draw.text((26, 22), fit_player, fill=(255, 255, 255, 255), font=f_title)
     draw.text(
         (26, 54),
-        f"Сложность: {diff_name}  •  WR: {wr}% ({wins}/{matches})  •  Смертей: {deaths}",
+        f"Макс.: {max_diff_name}  •  WR: {wr}% ({wins}/{matches})  •  Смертей: {deaths}",
         fill=(180, 192, 212, 255),
         font=f_sub,
     )
 
-    bar_x, bar_y, bar_w, bar_h = 560, 28, 350, 38
-    draw.rounded_rectangle([bar_x, bar_y, bar_x + bar_w, bar_y + bar_h], radius=10, fill=(30, 41, 59, 255), outline=(71, 85, 105, 255), width=1)
+    bar_x, bar_y, bar_w, bar_h = 530, 28, 380, 38
+    draw.rounded_rectangle([bar_x, bar_y, bar_x + bar_w, bar_y + bar_h], radius=10, fill=(30, 41, 59, 255), outline=accent, width=1)
     fill_w = int((done_cnt / total) * (bar_w - 6)) if total else 0
     if fill_w > 0:
-        draw.rounded_rectangle([bar_x + 3, bar_y + 3, bar_x + 3 + fill_w, bar_y + bar_h - 3], radius=8, fill=(34, 197, 94, 255))
-    p_txt = f"КУРЬЕР «АРЛЕКИН»: {done_cnt}/{total} ({pct}%)"
+        draw.rounded_rectangle([bar_x + 3, bar_y + 3, bar_x + 3 + fill_w, bar_y + bar_h - 3], radius=8, fill=accent)
+    p_txt = f"{active_diff}. {active_diff_name.upper()}: {done_cnt}/{total} ({pct}%)"
     pb = draw.textbbox((0, 0), p_txt, font=f_badge)
     draw.text((bar_x + (bar_w - (pb[2] - pb[0])) // 2, bar_y + 12), p_txt, fill=(255, 255, 255, 255), font=f_badge)
 
@@ -861,7 +1051,7 @@ async def render_progress_card(
         cy = start_y + r * (cell_h + gap_y)
         is_done = h["name"] in done_set
 
-        border_col = (34, 197, 94, 255) if is_done else (51, 65, 85, 255)
+        border_col = (*accent, 255) if is_done else (51, 65, 85, 255)
         bg_col = (20, 46, 33, 255) if is_done else (24, 29, 43, 255)
         draw.rounded_rectangle([cx, cy, cx + cell_w, cy + cell_h], radius=11, fill=bg_col, outline=border_col, width=2 if is_done else 1)
 
@@ -873,8 +1063,8 @@ async def render_progress_card(
         img.paste(ic, (cx + 12, cy + 6), ic)
 
         if is_done:
-            draw.rounded_rectangle([cx + cell_w - 34, cy + 8, cx + cell_w - 10, cy + 28], radius=6, fill=(34, 197, 94, 255))
-            draw.text((cx + cell_w - 28, cy + 11), "OK", fill=(255, 255, 255, 255), font=f_badge)
+            draw.rounded_rectangle([cx + cell_w - 34, cy + 8, cx + cell_w - 10, cy + 28], radius=6, fill=(*accent, 255))
+            draw.text((cx + cell_w - 28, cy + 11), "OK", fill=(15, 23, 42, 255) if active_diff in (1, 5) else (255, 255, 255, 255), font=f_badge)
 
         nm = _fit_text(draw, h["name"], f_name, cell_w - 10)
         nb = draw.textbbox((0, 0), nm, font=f_name)
@@ -886,7 +1076,6 @@ async def render_progress_card(
             font=f_name,
         )
 
-    # Полоса 9 скрытых героев 2-й главы (2 аккуратных ряда)
     draw.rounded_rectangle([24, 546, W - 24, 622], radius=12, fill=(24, 28, 40, 255), outline=(71, 85, 105, 255), width=1)
     draw.text((38, 558), "Глава 2 (ещё не доступны — 9 героев):", fill=(148, 163, 184, 255), font=f_name)
     hx, hy = 38, 582
@@ -905,7 +1094,7 @@ async def render_progress_card(
 
 
 # ==============================================================================
-# 6. КАРТОЧКА СРАВНЕНИЯ С ДРУГОМ
+# 6. КАРТОЧКА СРАВНЕНИЯ С ДРУГОМ (ПО ВЫБРАННОЙ СЛОЖНОСТИ)
 # ==============================================================================
 async def render_compare_card(
     my_name: str,
@@ -920,6 +1109,7 @@ async def render_compare_card(
     fr_matches: int,
     fr_deaths: int,
     fr_heroes: list[str],
+    view_diff: int = 3,
 ) -> bytes:
     await ensure_cyrillic_fonts()
     avail_map = {h["name"]: (k, h) for k, h in HERO_BUILDS.items() if h.get("available", True)}
@@ -941,6 +1131,8 @@ async def render_compare_card(
 
     fetched = {k: im for k, (im, _) in raw_fetched.items()}
 
+    active_diff_name = DIFFICULTIES.get(view_diff, "Арлекин")
+
     W, H = 920, 520
     img = Image.new("RGBA", (W, H), (13, 16, 24, 255))
     draw = ImageDraw.Draw(img)
@@ -953,7 +1145,7 @@ async def render_compare_card(
 
     title_txt = _fit_text(draw, f"{my_name.upper()}   VS   {fr_name.upper()}", f_title, W - 60)
     tb = draw.textbbox((0, 0), title_txt, font=f_title)
-    draw.text(((W - (tb[2] - tb[0])) // 2, 22), title_txt, fill=(255, 255, 255, 255), font=f_title)
+    draw.text(((W - (tb[2] - tb[0])) // 2, 20), title_txt, fill=(255, 255, 255, 255), font=f_title)
 
     total = len(avail_map)
     my_wr = int((my_wins / my_matches) * 100) if my_matches > 0 else 0
@@ -986,7 +1178,7 @@ async def render_compare_card(
             fr_wr / 100.0,
         ),
         (
-            "КУРЬЕР («АРЛЕКИН»)",
+            f"ГЕРОИ «{active_diff_name.upper()}»",
             short_me,
             f"{len(my_set)}/{total} ({int((len(my_set)/total)*100)}%)",
             len(my_set) > len(fr_set),
@@ -1003,7 +1195,7 @@ async def render_compare_card(
         mx = 26 + idx * (mw + 17)
         my = 64
         draw.rounded_rectangle([mx, my, mx + mw, my + 144], radius=14, fill=(27, 33, 49, 255), outline=(71, 85, 105, 255), width=1)
-        draw.text((mx + 14, my + 12), m_title, fill=(245, 158, 11, 255), font=f_sec)
+        draw.text((mx + 14, my + 12), _fit_text(draw, m_title, f_sec, mw - 28), fill=(245, 158, 11, 255), font=f_sec)
 
         draw.text((mx + 14, my + 38), n1, fill=(248, 250, 252, 255), font=f_sm_b)
         v1_w = draw.textbbox((0, 0), v1, font=f_sm)[2]
@@ -1028,9 +1220,9 @@ async def render_compare_card(
             draw.rounded_rectangle([mx + 14, my + 104, mx + 14 + int((mw - 28) * min(1.0, r2)), my + 116], radius=5, fill=(56, 189, 248, 255))
 
     rows_spec = [
-        (f"ЕСТЬ У {my_name.upper()}, НЕТ У {fr_name.upper()}", only_me, (34, 197, 94, 255), 224),
-        (f"ЕСТЬ У {fr_name.upper()}, НЕТ У {my_name.upper()}", only_fr, (56, 189, 248, 255), 318),
-        ("ЗАКРЫТО У ОБОИХ", both, (245, 158, 11, 255), 412),
+        (f"«{active_diff_name.upper()}» — ЕСТЬ У {my_name.upper()}, НЕТ У {fr_name.upper()}", only_me, (34, 197, 94, 255), 224),
+        (f"«{active_diff_name.upper()}» — ЕСТЬ У {fr_name.upper()}, НЕТ У {my_name.upper()}", only_fr, (56, 189, 248, 255), 318),
+        (f"«{active_diff_name.upper()}» — ЗАКРЫТО У ОБОИХ", both, (245, 158, 11, 255), 412),
     ]
 
     for r_title, h_list, col, ry in rows_spec:
@@ -1056,16 +1248,9 @@ async def render_compare_card(
 
 
 # ==============================================================================
-# 7. ВИЗУАЛЬНЫЙ ОТЧЁТ МАТЧА КАК В ИГРЕ + ВЫДЕЛЕНИЕ РЕДКОГО/АНОМАЛЬНОГО УРОНА
+# 7. ВИЗУАЛЬНЫЙ ОТЧЁТ СОЛО-МАТЧА + ВЫДЕЛЕНИЕ РЕДКОГО/АНОМАЛЬНОГО УРОНА
 # ==============================================================================
 async def render_match_report_card(match_data: dict) -> bytes:
-    """
-    Генерирует внутриигровую карточку отчёта матча:
-      - Портрет героя, уровень, статус (ПОБЕДА / ПОРАЖЕНИЕ), сложность, длительность
-      - 6 слотов инвентаря + слот реликвии/нейтралки
-      - K/D/A, добитые крипы (LH), GPM/XPM, Net Worth, Хил
-      - Особый блок НАНЕСЁННОГО УРОНА с неоновым свечением, искрами и шкалой редкости (6.1)
-    """
     await ensure_cyrillic_fonts()
 
     player_name = match_data.get("player_name") or "Игрок"
@@ -1113,7 +1298,6 @@ async def render_match_report_card(match_data: dict) -> bytes:
     main_border = dmg_accent if dmg_stars >= 3 else ((34, 197, 94) if won else (239, 68, 68))
     img = Image.new("RGBA", (W, H), (12, 15, 22, 255))
 
-    # --- НЕОНОВОЕ СВЕЧЕНИЕ ВОКРУГ БЛОКА УРОНА (ДЛЯ РЕДКИХ / ЭПИЧЕСКИХ / УНИКАЛЬНЫХ РЕЗУЛЬТАТОВ) ---
     dmg_box = [534, 140, 912, 396]
     if dmg_glow > 0:
         glow_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -1124,7 +1308,6 @@ async def render_match_report_card(match_data: dict) -> bytes:
             fill=(dmg_accent[0], dmg_accent[1], dmg_accent[2], 115 if dmg_stars >= 3 else 75),
         )
         if dmg_stars >= 4:
-            # Дополнительная престижная подсветка рамки всей карточки для мифического урона
             g_draw.rounded_rectangle(
                 [10, 10, W - 10, H - 10],
                 radius=20,
@@ -1137,7 +1320,6 @@ async def render_match_report_card(match_data: dict) -> bytes:
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle([10, 10, W - 10, H - 10], radius=20, fill=(20, 24, 36, 240), outline=main_border, width=2)
 
-    # Перерисовываем мягкое свечение поверх фона карточки под блоком урона
     if dmg_glow > 0:
         inner_glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         ig_draw = ImageDraw.Draw(inner_glow)
@@ -1159,7 +1341,6 @@ async def render_match_report_card(match_data: dict) -> bytes:
     f_badge = _get_font(11, bold=True)
     f_xs = _get_font(10, bold=True)
 
-    # --- ШАПКА МАТЧА ---
     hero_ic = _round_corners(fetched["hero"], 12)
     draw.rounded_rectangle([24, 24, 198, 124], radius=14, fill=(10, 12, 18, 255), outline=main_border, width=2)
     img.paste(hero_ic, (27, 27), hero_ic)
@@ -1171,7 +1352,6 @@ async def render_match_report_card(match_data: dict) -> bytes:
     fit_pl = _fit_text(draw, f"{player_name.upper()} — {hero_name}", f_title, 510)
     draw.text((214, 24), fit_pl, fill=(255, 255, 255, 255), font=f_title)
 
-    # Плашка ПОБЕДА / ПОРАЖЕНИЕ
     res_txt = "ПОБЕДА" if won else "ПОРАЖЕНИЕ"
     res_bg = (20, 83, 45) if won else (127, 29, 29)
     res_out = (34, 197, 94) if won else (239, 68, 68)
@@ -1180,7 +1360,6 @@ async def render_match_report_card(match_data: dict) -> bytes:
     draw.rounded_rectangle([214, 60, 214 + rw, 84], radius=8, fill=res_bg, outline=res_out, width=1)
     draw.text((224, 65), res_txt, fill=(255, 255, 255, 255), font=f_badge)
 
-    # Плашка сложности
     diff_txt = f"Сложность: {diff_name}"
     db_box = draw.textbbox((0, 0), diff_txt, font=f_badge)
     dw = db_box[2] - db_box[0] + 18
@@ -1193,7 +1372,6 @@ async def render_match_report_card(match_data: dict) -> bytes:
     id_str = f"  •  Match #{match_id}" if match_id else ""
     draw.text((214, 96), f"{time_str}{id_str}", fill=(160, 174, 192, 255), font=f_sub)
 
-    # --- ЛЕВАЯ ЧАСТЬ: СТАТИСТИКА ПЕРСОНАЖА + СЛОТЫ ПРЕДМЕТОВ ---
     stat_tiles = [
         ("K / D / A", f"{kills} / {deaths} / {assists}", (248, 250, 252)),
         ("ДОБИТО КРИПОВ", _fmt_num(last_hits), (56, 189, 248)),
@@ -1210,7 +1388,6 @@ async def render_match_report_card(match_data: dict) -> bytes:
         draw.text((sx + 14, sy + 10), st_lbl, fill=(148, 163, 184, 255), font=f_xs)
         draw.text((sx + 14, sy + 32), st_val, fill=st_col, font=f_stat)
 
-    # Инвентарь персонажа (6 слотов + нейтралка/реликвия)
     inv_y = 314
     draw.rounded_rectangle([24, inv_y, 510, 396], radius=12, fill=(24, 29, 43, 255), outline=(51, 65, 85, 255), width=1)
     draw.text((38, inv_y + 8), "ПРЕДМЕТЫ В КОНЦЕ МАТЧА", fill=(148, 163, 184, 255), font=f_xs)
@@ -1223,17 +1400,14 @@ async def render_match_report_card(match_data: dict) -> bytes:
             ic = _round_corners(fetched[f"it_{idx}"], 6)
             img.paste(ic, (ix, iy), ic)
 
-    # Слот реликвии / нейтрального предмета (круглый акцент)
     nx, ny = 448, inv_y + 23
     draw.ellipse([nx, ny, nx + 52, ny + 52], fill=(15, 20, 30, 255), outline=(245, 158, 11, 255), width=2)
     if "neutral" in fetched:
         nic = _round_corners(fetched["neutral"], 26)
         img.paste(nic, (nx, ny), nic)
 
-    # --- ПРАВАЯ ЧАСТЬ: ОСОБЫЙ БЛОК НАНЕСЁННОГО УРОНА (ПОДПУНКТ 6.1) ---
     draw.rounded_rectangle(dmg_box, radius=16, fill=(dmg_bg[0], dmg_bg[1], dmg_bg[2], 245), outline=dmg_accent, width=3 if dmg_stars >= 2 else 2)
     if dmg_stars >= 3:
-        # Двойная престижная рамка для Эпического (1M–1.5M) и Уникального (1.5M+) урона
         draw.rounded_rectangle(
             [dmg_box[0] + 5, dmg_box[1] + 5, dmg_box[2] - 5, dmg_box[3] - 5],
             radius=12,
@@ -1244,7 +1418,6 @@ async def render_match_report_card(match_data: dict) -> bytes:
     bx_mid = (dmg_box[0] + dmg_box[2]) // 2
     draw.text((dmg_box[0] + 18, dmg_box[1] + 16), "НАНЕСЁННЫЙ УРОН ЗА МАТЧ", fill=(226, 232, 240, 255), font=f_sec)
 
-    # Звёзды / искры и корона для редких порогов
     if dmg_stars >= 4:
         _draw_crown(draw, dmg_box[2] - 38, dmg_box[1] + 14, color=(250, 204, 21, 255))
     if dmg_stars >= 2:
@@ -1254,16 +1427,13 @@ async def render_match_report_card(match_data: dict) -> bytes:
         _draw_sparkle(draw, dmg_box[0] + 56, dmg_box[1] + 64, 5, color=dmg_accent)
         _draw_sparkle(draw, dmg_box[2] - 56, dmg_box[1] + 122, 5, color=dmg_accent)
 
-    # Крупное значение урона по центру
     dmg_txt = _fmt_num(hero_damage) if hero_damage > 0 else "Нет данных"
     db = draw.textbbox((0, 0), dmg_txt, font=f_dmg)
     dw_txt = db[2] - db[0]
     dmg_color = (255, 255, 255, 255) if dmg_stars < 3 else (254, 240, 138, 255)
-    # Тень под цифрой для объёма
     draw.text((bx_mid - dw_txt // 2 + 2, dmg_box[1] + 72), dmg_txt, fill=(10, 12, 18, 200), font=f_dmg)
     draw.text((bx_mid - dw_txt // 2, dmg_box[1] + 70), dmg_txt, fill=dmg_color, font=f_dmg)
 
-    # Бейдж степени редкости
     rt_txt = rarity["title"]
     rtb = draw.textbbox((0, 0), rt_txt, font=f_badge)
     rtw = rtb[2] - rtb[0] + 24
@@ -1276,11 +1446,9 @@ async def render_match_report_card(match_data: dict) -> bytes:
     )
     draw.text((bx_mid - (rtb[2] - rtb[0]) // 2, dmg_box[1] + 138), rt_txt, fill=dmg_accent, font=f_badge)
 
-    # Подпись уникальности
     sub_b = draw.textbbox((0, 0), rarity["subtitle"], font=f_sm)
     draw.text((bx_mid - (sub_b[2] - sub_b[0]) // 2, dmg_box[1] + 168), rarity["subtitle"], fill=(226, 232, 240, 255), font=f_sm)
 
-    # 5-сегментная шкала редкости урона
     tier_cols = [
         (148, 163, 184),
         (56, 189, 248),
@@ -1292,7 +1460,7 @@ async def render_match_report_card(match_data: dict) -> bytes:
     seg_total = 5 * seg_w + 4 * seg_gap
     seg_x0 = bx_mid - seg_total // 2
     seg_y = dmg_box[1] + 206
-    active_idx = dmg_stars  # 0..4
+    active_idx = dmg_stars
     for s_i in range(5):
         sx_i = seg_x0 + s_i * (seg_w + seg_gap)
         filled_col = tier_cols[s_i] if s_i <= active_idx else (30, 38, 54)
@@ -1303,10 +1471,145 @@ async def render_match_report_card(match_data: dict) -> bytes:
     draw.text((seg_x0 + 210, seg_y + 18), "1M", fill=(245, 158, 11, 255), font=f_xs)
     draw.text((seg_x0 + 286, seg_y + 18), "1.5M+", fill=(251, 113, 133, 255), font=f_xs)
 
-    # Нижняя полоса
     draw.rounded_rectangle([24, 412, W - 24, 446], radius=10, fill=(27, 33, 49, 255))
     heal_txt = f"Лечение союзников: {_fmt_num(hero_healing)}" if hero_healing > 0 else "Режим: Балаган Безумия (Midway of Madness)"
     draw.text((38, 422), heal_txt, fill=(203, 213, 225, 255), font=f_sm)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+# ==============================================================================
+# 8. СКЛЕЕННАЯ КАРТОЧКА ПАТИ-МАТЧА (ОДИН ПОСТ НА ВСЮ КОМАНДУ СЕРВЕРА)
+# ==============================================================================
+async def render_party_report_card(
+    party_entries: list[dict],
+    match_id: int,
+    duration: int,
+    won: bool,
+    difficulty: int,
+) -> bytes:
+    """
+    Генерирует единую карточку совместного пати-забега для 2–5 участников сервера:
+    портрет героя, ник, K/D/A, LH, слоты инвентаря и выделение редкого урона по каждому игроку.
+    """
+    await ensure_cyrillic_fonts()
+    entries = sorted(party_entries, key=lambda x: int(x.get("hero_damage") or 0), reverse=True)[:5]
+
+    timeout = aiohttp.ClientTimeout(total=10)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        tasks = {}
+        for idx, p in enumerate(entries):
+            tasks[f"h_{idx}"] = asyncio.create_task(
+                get_dota_icon(session, "heroes", p.get("hero_slug") or "ringmaster", (108, 60), p.get("hero_name") or "Hero")
+            )
+            for i_idx, s in enumerate((p.get("item_slugs") or [])[:6]):
+                if s:
+                    tasks[f"it_{idx}_{i_idx}"] = asyncio.create_task(
+                        get_dota_icon(session, "items", s, (38, 28), s)
+                    )
+        raw_fetched = {k: await t for k, t in tasks.items()}
+
+    fetched = {k: im for k, (im, _) in raw_fetched.items()}
+
+    top_dmg = max((int(p.get("hero_damage") or 0) for p in entries), default=0)
+    top_rarity = get_damage_rarity(top_dmg)
+    main_border = top_rarity["accent"] if top_rarity["stars"] >= 3 else ((34, 197, 94) if won else (239, 68, 68))
+
+    row_h = 88
+    row_gap = 10
+    W = 960
+    H = 122 + len(entries) * (row_h + row_gap) + 32
+
+    img = Image.new("RGBA", (W, H), (12, 15, 22, 255))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle([10, 10, W - 10, H - 10], radius=20, fill=(20, 24, 36, 255), outline=main_border, width=2)
+
+    f_title = _get_font(22, bold=True)
+    f_sub = _get_font(13, bold=False)
+    f_name = _get_font(15, bold=True)
+    f_stat = _get_font(13, bold=True)
+    f_dmg = _get_font(18, bold=True)
+    f_badge = _get_font(11, bold=True)
+    f_xs = _get_font(10, bold=True)
+
+    diff_name = DIFFICULTIES.get(difficulty, "Клоун")
+    mins, secs = divmod(duration, 60)
+
+    res_txt = "ПОБЕДА ПАТИ" if won else "ПОРАЖЕНИЕ ПАТИ"
+    res_bg = (20, 83, 45) if won else (127, 29, 29)
+    res_out = (34, 197, 94) if won else (239, 68, 68)
+    rb = draw.textbbox((0, 0), res_txt, font=f_badge)
+    rw = rb[2] - rb[0] + 22
+    draw.rounded_rectangle([24, 24, 24 + rw, 48], radius=8, fill=res_bg, outline=res_out, width=1)
+    draw.text((35, 29), res_txt, fill=(255, 255, 255, 255), font=f_badge)
+
+    draw.text((24 + rw + 14, 22), f"СОВМЕСТНЫЙ ЗАБЕГ ({len(entries)} ИГР.)", fill=(255, 255, 255, 255), font=f_title)
+    draw.text(
+        (24, 60),
+        f"Сложность: {diff_name}  •  Время: {mins}:{secs:02d}  •  Match #{match_id}",
+        fill=(180, 192, 212, 255),
+        font=f_sub,
+    )
+
+    if top_rarity["stars"] >= 2:
+        tr_txt = f"ПИК УРОНА: {top_rarity['title']}"
+        trb = draw.textbbox((0, 0), tr_txt, font=f_badge)
+        trw = trb[2] - trb[0] + 20
+        draw.rounded_rectangle([W - 24 - trw, 26, W - 24, 52], radius=8, fill=top_rarity["bg"], outline=top_rarity["accent"], width=2)
+        draw.text((W - 24 - trw + 10, 32), tr_txt, fill=top_rarity["accent"], font=f_badge)
+
+    y_cur = 96
+    for idx, p in enumerate(entries):
+        dmg = int(p.get("hero_damage") or 0)
+        rar = get_damage_rarity(dmg)
+        r_acc = rar["accent"]
+        r_bg = rar["bg"]
+        r_stars = rar["stars"]
+
+        row_outline = r_acc if r_stars >= 2 else (51, 65, 85)
+        draw.rounded_rectangle([24, y_cur, W - 24, y_cur + row_h], radius=14, fill=(26, 32, 47, 255), outline=row_outline, width=2 if r_stars >= 2 else 1)
+
+        hic = _round_corners(fetched[f"h_{idx}"], 8)
+        draw.rounded_rectangle([34, y_cur + 12, 146, y_cur + 76], radius=9, outline=row_outline, width=1)
+        img.paste(hic, (36, y_cur + 14), hic)
+
+        lvl = int(p.get("level") or 0)
+        if lvl > 0:
+            draw.rounded_rectangle([114, y_cur + 56, 144, y_cur + 73], radius=4, fill=(15, 23, 42, 235), outline=(245, 158, 11, 255), width=1)
+            draw.text((119, y_cur + 58), str(lvl), fill=(250, 204, 21, 255), font=f_xs)
+
+        pname = _fit_text(draw, p.get("player_name") or "Игрок", f_name, 220)
+        hname = p.get("hero_name") or "Hero"
+        draw.text((158, y_cur + 12), pname, fill=(255, 255, 255, 255), font=f_name)
+        draw.text((158, y_cur + 34), hname, fill=(148, 163, 184, 255), font=f_sub)
+
+        kda_txt = f"KDA {int(p.get('kills') or 0)}/{int(p.get('deaths') or 0)}/{int(p.get('assists') or 0)}  •  LH {int(p.get('last_hits') or 0)}"
+        draw.text((158, y_cur + 56), kda_txt, fill=(203, 213, 225, 255), font=f_stat)
+
+        ix0 = 420
+        for i_idx in range(6):
+            ix = ix0 + i_idx * 42
+            iy = y_cur + 30
+            draw.rounded_rectangle([ix, iy, ix + 38, iy + 28], radius=5, fill=(15, 20, 30, 255), outline=(64, 76, 98, 255), width=1)
+            if f"it_{idx}_{i_idx}" in fetched:
+                iic = _round_corners(fetched[f"it_{idx}_{i_idx}"], 4)
+                img.paste(iic, (ix, iy), iic)
+
+        dx1, dx2 = 688, W - 36
+        draw.rounded_rectangle([dx1, y_cur + 12, dx2, y_cur + row_h - 12], radius=10, fill=r_bg, outline=r_acc, width=2 if r_stars >= 2 else 1)
+
+        if r_stars >= 4:
+            _draw_crown(draw, dx2 - 24, y_cur + 16, color=(250, 204, 21, 255))
+        elif r_stars >= 2:
+            _draw_sparkle(draw, dx2 - 16, y_cur + 24, 6, color=(250, 204, 21, 255))
+
+        d_str = _fmt_num(dmg) if dmg > 0 else "—"
+        draw.text((dx1 + 14, y_cur + 18), d_str, fill=(254, 240, 138, 255) if r_stars >= 3 else (255, 255, 255, 255), font=f_dmg)
+        draw.text((dx1 + 14, y_cur + 46), rar["title"], fill=r_acc, font=f_xs)
+
+        y_cur += row_h + row_gap
 
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=True)

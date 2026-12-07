@@ -1,6 +1,7 @@
 import os
 import re
 import io
+import time
 import html as html_lib
 import json
 import asyncio
@@ -33,18 +34,35 @@ from card_renderer import (
     ensure_cyrillic_fonts,
     clear_card_cache,
     render_build_card,
+    render_souvenirs_card,
     render_roster_card,
     render_all_relics_card,
     render_relic_card,
     render_progress_card,
     render_compare_card,
     render_match_report_card,
+    render_party_report_card,
 )
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "ВСТАВЬ_СЮДА_ТОКЕН_БОТА")
 STEAM_API_KEY = os.getenv("STEAM_API_KEY", "").strip()
+OPENDOTA_API_KEY = os.getenv("OPENDOTA_API_KEY", "").strip()
 DB_PATH = "balagan_bot.db"
 STEAM_OFFSET = 76561197960265728
+
+PUBLIC_SCOPE_LABELS = {
+    "members": "Только участники сервера (для пабликов)",
+    "members_and_admin_friends": "Участники сервера + друзья админа",
+    "off": "Отключить автоотчёты в общем чате",
+}
+
+PUBLIC_FILTER_LABELS = {
+    "all": "Все матчи режима",
+    "wins": "Только победы",
+    "high_diff": "Только сложности 4–5 (Скоморох / Король)",
+    "rare_dmg": "Только редкий урон (400 000+)",
+    "epic_dmg": "Только эпический и уникальный урон (800 000+)",
+}
 
 
 def steam64_to_32(steam_id64: int) -> int:
@@ -55,8 +73,432 @@ def steam32_to_64(steam_id32: int) -> int:
     return steam_id32 + STEAM_OFFSET
 
 
+def od_url(path: str) -> str:
+    """Формирует URL OpenDota API с автоматической подстановкой OPENDOTA_API_KEY, если задан."""
+    base = f"https://api.opendota.com/api/{path.lstrip('/')}"
+    if OPENDOTA_API_KEY:
+        sep = "&" if "?" in base else "?"
+        return f"{base}{sep}api_key={quote(OPENDOTA_API_KEY, safe='')}"
+    return base
+
+
+# ==============================================================================
+# УТИЛИТЫ ХРАНЕНИЯ ПРОГРЕССА ГЕРОЕВ ПО КАЖДОЙ СЛОЖНОСТИ (1–5)
+# ==============================================================================
+def parse_progress_by_diff(raw_json: str | None) -> dict[str, list[str]]:
+    """Возвращает словарь {'1': [...], '2': [...], ..., '5': [...]} закрытых героев по сложностям."""
+    avail_set = set(COURIER_HEROES)
+    out: dict[str, list[str]] = {str(d): [] for d in range(1, 6)}
+    if not raw_json:
+        return out
+    try:
+        parsed = json.loads(raw_json)
+    except Exception:
+        return out
+
+    if isinstance(parsed, dict):
+        for k, vals in parsed.items():
+            sk = str(k)
+            if sk in out and isinstance(vals, list):
+                out[sk] = sorted({str(v) for v in vals if str(v) in avail_set})
+    elif isinstance(parsed, list):
+        out["1"] = sorted({str(v) for v in parsed if str(v) in avail_set})
+    return out
+
+
+def dump_progress_by_diff(pmap: dict[str, list[str]]) -> str:
+    clean = {str(d): sorted(set(pmap.get(str(d), []))) for d in range(1, 6)}
+    return json.dumps(clean, ensure_ascii=False)
+
+
+def get_heroes_for_diff(raw_json: str | None, diff: int) -> list[str]:
+    pmap = parse_progress_by_diff(raw_json)
+    return pmap.get(str(max(1, min(5, int(diff or 1)))), [])
+
+
+def set_heroes_for_diff(raw_json: str | None, diff: int, heroes: list[str]) -> str:
+    pmap = parse_progress_by_diff(raw_json)
+    avail_set = set(COURIER_HEROES)
+    pmap[str(max(1, min(5, int(diff or 1))))] = sorted({h for h in heroes if h in avail_set})
+    return dump_progress_by_diff(pmap)
+
+
+def merge_heroes_for_diff(raw_json: str | None, diff: int, new_heroes: set[str]) -> str:
+    if not new_heroes:
+        return dump_progress_by_diff(parse_progress_by_diff(raw_json))
+    pmap = parse_progress_by_diff(raw_json)
+    avail_set = set(COURIER_HEROES)
+    key = str(max(1, min(5, int(diff or 1))))
+    pmap[key] = sorted((set(pmap.get(key, [])) | new_heroes) & avail_set)
+    return dump_progress_by_diff(pmap)
+
+
+def merge_progress_maps(json_a: str | None, json_b: str | None) -> str:
+    a = parse_progress_by_diff(json_a)
+    b = parse_progress_by_diff(json_b)
+    avail_set = set(COURIER_HEROES)
+    merged = {
+        str(d): sorted((set(a.get(str(d), [])) | set(b.get(str(d), []))) & avail_set)
+        for d in range(1, 6)
+    }
+    return dump_progress_by_diff(merged)
+
+
+# ==============================================================================
+# ИНИЦИАЛИЗАЦИЯ БАЗЫ ДАННЫХ И АВТОМИГРАЦИЯ СТАРОЙ СХЕМЫ
+# ==============================================================================
+async def init_and_migrate_db(db_path: str = DB_PATH) -> None:
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS players (
+                steam32 INTEGER PRIMARY KEY,
+                steam64 INTEGER DEFAULT 0,
+                persona_name TEXT DEFAULT '',
+                max_diff INTEGER DEFAULT 1,
+                wins INTEGER DEFAULT 0,
+                matches INTEGER DEFAULT 0,
+                deaths INTEGER DEFAULT 0,
+                last_match_id INTEGER DEFAULT 0,
+                last_active_ts INTEGER DEFAULT 0,
+                last_polled_ts INTEGER DEFAULT 0,
+                progress_by_diff TEXT DEFAULT '{}'
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS discord_accounts (
+                discord_id INTEGER PRIMARY KEY,
+                discord_name TEXT DEFAULT '',
+                steam32 INTEGER DEFAULT 0,
+                dm_friends_notify INTEGER DEFAULT 0,
+                hide_in_public INTEGER DEFAULT 0
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS user_friends (
+                owner_discord_id INTEGER,
+                friend_steam32 INTEGER,
+                custom_name TEXT DEFAULT '',
+                is_manual INTEGER DEFAULT 0,
+                PRIMARY KEY (owner_discord_id, friend_steam32)
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS guild_members (
+                guild_id INTEGER,
+                discord_id INTEGER,
+                PRIMARY KEY (guild_id, discord_id)
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS guild_settings (
+                guild_id INTEGER PRIMARY KEY,
+                report_channel_id INTEGER DEFAULT 0,
+                public_scope TEXT DEFAULT 'members',
+                public_filter TEXT DEFAULT 'all',
+                group_party INTEGER DEFAULT 1,
+                admin_discord_id INTEGER DEFAULT 0
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS event_matches (
+                match_id INTEGER,
+                steam32 INTEGER,
+                hero_id INTEGER,
+                won INTEGER,
+                kills INTEGER,
+                deaths INTEGER,
+                assists INTEGER,
+                duration INTEGER,
+                start_time INTEGER,
+                PRIMARY KEY (match_id, steam32)
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS event_match_players (
+                match_id INTEGER,
+                account_id INTEGER,
+                hero_id INTEGER,
+                won INTEGER,
+                kills INTEGER,
+                deaths INTEGER,
+                assists INTEGER,
+                last_hits INTEGER,
+                hero_damage INTEGER,
+                hero_healing INTEGER,
+                gpm INTEGER,
+                xpm INTEGER,
+                net_worth INTEGER,
+                level INTEGER,
+                duration INTEGER,
+                items_json TEXT,
+                neutral_item INTEGER,
+                PRIMARY KEY (match_id, account_id, hero_id)
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS announced_targets (
+                match_id INTEGER,
+                target_key TEXT,
+                PRIMARY KEY (match_id, target_key)
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS meta_state (
+                key TEXT PRIMARY KEY,
+                val TEXT
+            )
+            """
+        )
+        await db.commit()
+
+        cur_m = await db.execute("SELECT val FROM meta_state WHERE key = 'migrated_v2'")
+        if await cur_m.fetchone():
+            return
+
+        cur_old_tbl = await db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='users'"
+        )
+        has_legacy_users = bool(await cur_old_tbl.fetchone())
+
+        linked_discord_owners: list[int] = []
+        if has_legacy_users:
+            cur_cols = await db.execute("PRAGMA table_info(users)")
+            col_names = {r[1] for r in await cur_cols.fetchall()}
+            has_manual = "is_manual" in col_names
+            sel_manual = "COALESCE(is_manual, 0)" if has_manual else "0"
+
+            cur_u = await db.execute(
+                f"SELECT discord_id, discord_name, steam64, steam32, max_diff, wins, matches, deaths, last_match_id, courier_heroes, {sel_manual} FROM users"
+            )
+            legacy_rows = await cur_u.fetchall()
+
+            legacy_friends: list[tuple[int, str, int]] = []
+            now_ts = int(time.time())
+
+            for row in legacy_rows:
+                d_id, d_name, s64, s32, m_diff, wins, matches, deaths, last_mid, c_heroes, is_man = row
+                d_id = int(d_id)
+                s32 = int(s32 or 0)
+                s64 = int(s64 or 0)
+                m_diff = max(1, min(5, int(m_diff or 1)))
+                d_name = d_name or f"Игрок #{s32 or abs(d_id)}"
+
+                try:
+                    old_h_list = json.loads(c_heroes) if c_heroes else []
+                except Exception:
+                    old_h_list = []
+                p_json = set_heroes_for_diff("{}", m_diff, old_h_list if isinstance(old_h_list, list) else [])
+
+                player_key = s32 if s32 > 0 else (-d_id if d_id > 0 else d_id)
+                await db.execute(
+                    """
+                    INSERT INTO players (
+                        steam32, steam64, persona_name, max_diff, wins, matches, deaths,
+                        last_match_id, last_active_ts, last_polled_ts, progress_by_diff
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                    ON CONFLICT(steam32) DO UPDATE SET
+                        steam64 = MAX(players.steam64, excluded.steam64),
+                        max_diff = MAX(players.max_diff, excluded.max_diff),
+                        wins = MAX(players.wins, excluded.wins),
+                        matches = MAX(players.matches, excluded.matches),
+                        deaths = MAX(players.deaths, excluded.deaths),
+                        last_match_id = MAX(players.last_match_id, excluded.last_match_id)
+                    """,
+                    (player_key, s64, d_name, m_diff, wins or 0, matches or 0, deaths or 0, last_mid or 0, now_ts, p_json),
+                )
+
+                if d_id > 0:
+                    linked_discord_owners.append(d_id)
+                    await db.execute(
+                        """
+                        INSERT INTO discord_accounts (discord_id, discord_name, steam32, dm_friends_notify, hide_in_public)
+                        VALUES (?, ?, ?, 0, 0)
+                        ON CONFLICT(discord_id) DO UPDATE SET
+                            discord_name = excluded.discord_name,
+                            steam32 = excluded.steam32
+                        """,
+                        (d_id, d_name, player_key),
+                    )
+                elif s32 > 0:
+                    legacy_friends.append((s32, d_name, int(is_man or 0)))
+
+            for owner_id in linked_discord_owners:
+                for f_s32, f_name, f_man in legacy_friends:
+                    await db.execute(
+                        """
+                        INSERT OR IGNORE INTO user_friends (owner_discord_id, friend_steam32, custom_name, is_manual)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (owner_id, f_s32, f_name if f_man else "", f_man),
+                    )
+
+        cur_cfg_tbl = await db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='config'"
+        )
+        if await cur_cfg_tbl.fetchone():
+            cur_c = await db.execute("SELECT guild_id, report_channel_id FROM config")
+            default_admin = linked_discord_owners[0] if linked_discord_owners else 0
+            for gid, ch_id in await cur_c.fetchall():
+                await db.execute(
+                    """
+                    INSERT OR IGNORE INTO guild_settings
+                    (guild_id, report_channel_id, public_scope, public_filter, group_party, admin_discord_id)
+                    VALUES (?, ?, 'members', 'all', 1, ?)
+                    """,
+                    (int(gid), int(ch_id or 0), default_admin),
+                )
+                for owner_id in linked_discord_owners:
+                    await db.execute(
+                        "INSERT OR IGNORE INTO guild_members (guild_id, discord_id) VALUES (?, ?)",
+                        (int(gid), owner_id),
+                    )
+
+        await db.execute("INSERT OR REPLACE INTO meta_state (key, val) VALUES ('migrated_v2', '1')")
+        await db.commit()
+
+
+async def ensure_discord_account(
+    user: discord.abc.User,
+    guild_id: int | None = None,
+) -> tuple[int, str, int, int, int]:
+    """
+    Гарантирует наличие записей в discord_accounts, players и guild_members.
+    Возвращает (steam32_key, discord_name, dm_friends_notify, hide_in_public, is_steam_linked).
+    """
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT steam32, dm_friends_notify, hide_in_public FROM discord_accounts WHERE discord_id = ?",
+            (user.id,),
+        )
+        row = await cur.fetchone()
+        if not row:
+            synth_key = -user.id
+            await db.execute(
+                """
+                INSERT OR IGNORE INTO players (steam32, steam64, persona_name, max_diff, wins, matches, deaths, progress_by_diff)
+                VALUES (?, 0, ?, 1, 0, 0, 0, '{}')
+                """,
+                (synth_key, user.display_name),
+            )
+            await db.execute(
+                """
+                INSERT INTO discord_accounts (discord_id, discord_name, steam32, dm_friends_notify, hide_in_public)
+                VALUES (?, ?, ?, 0, 0)
+                """,
+                (user.id, user.display_name, synth_key),
+            )
+            s32_key, dm_opt, hide_opt = synth_key, 0, 0
+        else:
+            s32_key, dm_opt, hide_opt = int(row[0] or -user.id), int(row[1] or 0), int(row[2] or 0)
+            await db.execute(
+                "UPDATE discord_accounts SET discord_name = ? WHERE discord_id = ?",
+                (user.display_name, user.id),
+            )
+            await db.execute(
+                """
+                INSERT OR IGNORE INTO players (steam32, steam64, persona_name, max_diff, wins, matches, deaths, progress_by_diff)
+                VALUES (?, 0, ?, 1, 0, 0, 0, '{}')
+                """,
+                (s32_key, user.display_name),
+            )
+
+        if guild_id:
+            await db.execute(
+                "INSERT OR IGNORE INTO guild_members (guild_id, discord_id) VALUES (?, ?)",
+                (guild_id, user.id),
+            )
+        await db.commit()
+
+    return s32_key, user.display_name, dm_opt, hide_opt, 1 if s32_key > 0 else 0
+
+
+async def get_player_record(steam32_key: int) -> tuple[int, str, int, int, int, int, str]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT steam32, persona_name, max_diff, wins, matches, deaths, progress_by_diff FROM players WHERE steam32 = ?",
+            (steam32_key,),
+        )
+        row = await cur.fetchone()
+    if not row:
+        return (steam32_key, "Игрок", 1, 0, 0, 0, "{}")
+    return (
+        int(row[0]),
+        row[1] or f"Игрок #{row[0]}",
+        max(1, min(5, int(row[2] or 1))),
+        int(row[3] or 0),
+        int(row[4] or 0),
+        int(row[5] or 0),
+        row[6] or "{}",
+    )
+
+
+async def get_user_friends_records(owner_discord_id: int) -> list[tuple[int, str, int, int, int, int, str]]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            """
+            SELECT p.steam32,
+                   CASE WHEN uf.custom_name != '' THEN uf.custom_name
+                        WHEN da.discord_name IS NOT NULL AND da.discord_name != '' THEN da.discord_name
+                        WHEN p.persona_name != '' THEN p.persona_name
+                        ELSE 'Игрок #' || p.steam32 END AS disp_name,
+                   p.max_diff, p.wins, p.matches, p.deaths, p.progress_by_diff
+            FROM user_friends uf
+            JOIN players p ON p.steam32 = uf.friend_steam32
+            LEFT JOIN discord_accounts da ON da.steam32 = p.steam32
+            WHERE uf.owner_discord_id = ?
+            ORDER BY p.max_diff DESC, p.wins DESC
+            """,
+            (owner_discord_id,),
+        )
+        rows = await cur.fetchall()
+    return [
+        (int(r[0]), r[1], max(1, min(5, int(r[2] or 1))), int(r[3] or 0), int(r[4] or 0), int(r[5] or 0), r[6] or "{}")
+        for r in rows
+    ]
+
+
+async def get_guild_leaderboard_rows(guild_id: int) -> list[tuple[int, str, int, int, int, int, str]]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            """
+            SELECT p.steam32,
+                   CASE WHEN da.discord_name != '' THEN da.discord_name ELSE p.persona_name END AS disp_name,
+                   p.max_diff, p.wins, p.matches, p.deaths, p.progress_by_diff
+            FROM guild_members gm
+            JOIN discord_accounts da ON da.discord_id = gm.discord_id
+            JOIN players p ON p.steam32 = da.steam32
+            WHERE gm.guild_id = ?
+            """,
+            (guild_id,),
+        )
+        rows = await cur.fetchall()
+    return [
+        (int(r[0]), r[1] or "Игрок", max(1, min(5, int(r[2] or 1))), int(r[3] or 0), int(r[4] or 0), int(r[5] or 0), r[6] or "{}")
+        for r in rows
+    ]
+
+
+# ==============================================================================
+# STEAM & OPENDOTA API
+# ==============================================================================
 async def resolve_steam_ids(raw_input: str) -> tuple[int, int] | None:
-    """Распознаёт SteamID64, короткий Dota Friend ID (Steam32), ссылки на Steam/OpenDota/Dotabuff или ник."""
     raw = raw_input.strip()
 
     m64 = re.search(r"(7656119\d{10})", raw)
@@ -80,7 +522,7 @@ async def resolve_steam_ids(raw_input: str) -> tuple[int, int] | None:
         timeout = aiohttp.ClientTimeout(total=8)
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(f"https://api.opendota.com/api/search?q={encoded_q}") as resp:
+                async with session.get(od_url(f"search?q={encoded_q}")) as resp:
                     if resp.status == 200:
                         results = await resp.json()
                         if results and isinstance(results, list):
@@ -93,11 +535,6 @@ async def resolve_steam_ids(raw_input: str) -> tuple[int, int] | None:
 
 
 async def fetch_steam_friends(steam64: int) -> tuple[list[int], str | None]:
-    """
-    Получает список SteamID64 друзей из профиля Steam:
-    1) Через официальный ISteamUser/GetFriendList (если задан STEAM_API_KEY)
-    2) Через публичную HTML-страницу друзей Steam Community (без ключа при открытом списке друзей)
-    """
     if not steam64 or steam64 <= STEAM_OFFSET:
         return [], "Не указан корректный SteamID64."
 
@@ -158,7 +595,6 @@ async def fetch_steam_friends(steam64: int) -> tuple[list[int], str | None]:
 
 
 async def fetch_steam_persona_fallback(session: aiohttp.ClientSession, steam64: int) -> str | None:
-    """Резервное получение ника из HTML-профиля Steam, если OpenDota его не отдал."""
     try:
         async with session.get(f"https://steamcommunity.com/profiles/{steam64}/") as resp:
             if resp.status == 200:
@@ -176,21 +612,20 @@ async def fetch_opendota_profile_and_matches(
     session: aiohttp.ClientSession | None = None,
     fetch_profile: bool = True,
     limit: int = 100,
+    lightweight: bool = False,
 ) -> dict:
-    """
-    Глубоко сканирует историю матчей игрока в режиме (game_mode 15/19) из OpenDota API:
-    recentMatches + matches?significant=0&limit=100.
-    Возвращает сводную статистику, список всех матчей режима и список героев, на которых были победы.
-    """
     result = {
         "persona_name": None,
         "found_matches": 0,
         "wins": 0,
         "deaths": 0,
         "latest_match_id": 0,
+        "latest_start_time": 0,
         "public_visible": False,
-        "event_matches": [],     # список словарей матчей режима
-        "won_hero_names": set(), # имена доступных героев с победами
+        "rate_limited": False,
+        "had_error": False,
+        "event_matches": [],
+        "won_hero_names": set(),
     }
 
     own_session = session is None
@@ -200,38 +635,51 @@ async def fetch_opendota_profile_and_matches(
     try:
         seen_matches: dict[int, dict] = {}
 
+        # Основной запрос matches?significant=0 уже включает недавние ивент-матчи (1 запрос вместо 2!)
         try:
-            async with session.get(f"https://api.opendota.com/api/players/{steam32}/recentMatches") as m_resp:
-                if m_resp.status == 200:
-                    matches = await m_resp.json()
-                    if isinstance(matches, list) and len(matches) > 0:
-                        result["public_visible"] = True
-                        for m in matches:
-                            mid = m.get("match_id")
-                            if mid:
-                                seen_matches[int(mid)] = m
-        except Exception:
-            pass
-
-        try:
-            async with session.get(
-                f"https://api.opendota.com/api/players/{steam32}/matches?significant=0&limit={limit}"
-            ) as s_resp:
+            async with session.get(od_url(f"players/{steam32}/matches?significant=0&limit={limit}")) as s_resp:
+                if s_resp.status == 429:
+                    result["rate_limited"] = True
+                    return result
                 if s_resp.status == 200:
                     s_matches = await s_resp.json()
                     if isinstance(s_matches, list) and len(s_matches) > 0:
                         result["public_visible"] = True
                         for m in s_matches:
                             mid = m.get("match_id")
-                            if mid and int(mid) not in seen_matches:
+                            if mid:
                                 seen_matches[int(mid)] = m
+                else:
+                    result["had_error"] = True
         except Exception:
-            pass
+            result["had_error"] = True
+
+        # Дополнительный recentMatches делаем только при глубокой проверке (не в массовом скане друзей)
+        if not lightweight:
+            try:
+                async with session.get(od_url(f"players/{steam32}/recentMatches")) as m_resp:
+                    if m_resp.status == 429:
+                        result["rate_limited"] = True
+                        return result
+                    if m_resp.status == 200:
+                        matches = await m_resp.json()
+                        if isinstance(matches, list) and len(matches) > 0:
+                            result["public_visible"] = True
+                            for m in matches:
+                                mid = m.get("match_id")
+                                if mid and int(mid) not in seen_matches:
+                                    seen_matches[int(mid)] = m
+            except Exception:
+                pass
 
         avail_names_set = set(COURIER_HEROES)
         event_list = []
 
         for mid, m in sorted(seen_matches.items(), key=lambda kv: kv[0], reverse=True):
+            st_ts = int(m.get("start_time") or 0)
+            if st_ts > result["latest_start_time"]:
+                result["latest_start_time"] = st_ts
+
             if m.get("game_mode") not in (15, 19):
                 continue
             won = (m.get("player_slot", 0) < 128) == bool(m.get("radiant_win"))
@@ -240,7 +688,6 @@ async def fetch_opendota_profile_and_matches(
             kills = int(m.get("kills") or 0)
             assists = int(m.get("assists") or 0)
             duration = int(m.get("duration") or 0)
-            start_time = int(m.get("start_time") or 0)
 
             result["found_matches"] += 1
             if won:
@@ -261,14 +708,14 @@ async def fetch_opendota_profile_and_matches(
                 "deaths": deaths,
                 "assists": assists,
                 "duration": duration,
-                "start_time": start_time,
+                "start_time": st_ts,
             })
 
         result["event_matches"] = event_list
 
         if fetch_profile or result["found_matches"] > 0:
             try:
-                async with session.get(f"https://api.opendota.com/api/players/{steam32}") as p_resp:
+                async with session.get(od_url(f"players/{steam32}")) as p_resp:
                     if p_resp.status == 200:
                         pdata = await p_resp.json()
                         profile = pdata.get("profile") or {}
@@ -291,16 +738,10 @@ async def fetch_and_store_full_match_details(
     match_id: int,
     session: aiohttp.ClientSession | None = None,
 ) -> dict[int, dict]:
-    """
-    Загружает полные детали матча из OpenDota /api/matches/{match_id}, сохраняет ВСЕХ участников
-    матча в event_match_players (для онлайн-меты предметов и детальных карточек отчёта) и
-    возвращает словарь {account_id: player_stats_dict}.
-    """
     await ensure_constants()
     if not match_id or match_id <= 0:
         return {}
 
-    # Сначала проверим локальный кэш в SQLite
     cached_players: dict[int, dict] = {}
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
@@ -312,8 +753,7 @@ async def fetch_and_store_full_match_details(
             """,
             (match_id,),
         )
-        rows = await cur.fetchall()
-        for r in rows:
+        for r in await cur.fetchall():
             acc_id = int(r[0])
             cached_players[acc_id] = {
                 "match_id": match_id,
@@ -343,7 +783,7 @@ async def fetch_and_store_full_match_details(
 
     data = None
     try:
-        async with session.get(f"https://api.opendota.com/api/matches/{match_id}") as resp:
+        async with session.get(od_url(f"matches/{match_id}")) as resp:
             if resp.status == 200:
                 data = await resp.json()
     except Exception:
@@ -393,23 +833,9 @@ async def fetch_and_store_full_match_details(
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    match_id,
-                    acc_id,
-                    hid,
-                    1 if won else 0,
-                    kills,
-                    deaths,
-                    assists,
-                    last_hits,
-                    hero_dmg,
-                    hero_heal,
-                    gpm,
-                    xpm,
-                    net_worth,
-                    level,
-                    duration,
-                    json.dumps([x for x in item_ids if x > 0]),
-                    neutral_id,
+                    match_id, acc_id, hid, 1 if won else 0, kills, deaths, assists,
+                    last_hits, hero_dmg, hero_heal, gpm, xpm, net_worth,
+                    level, duration, json.dumps([x for x in item_ids if x > 0]), neutral_id,
                 ),
             )
             if acc_id > 0:
@@ -437,11 +863,7 @@ async def fetch_and_store_full_match_details(
     return parsed_map
 
 
-def _build_match_card_payload(
-    player_name: str,
-    difficulty: int,
-    p_stats: dict,
-) -> dict:
+def _build_match_card_payload(player_name: str, difficulty: int, p_stats: dict) -> dict:
     hid = int(p_stats.get("hero_id") or 0)
     hinfo = get_hero_info_by_id(hid)
 
@@ -479,7 +901,21 @@ def _build_match_card_payload(
     }
 
 
-async def _save_event_matches_to_db(db: aiosqlite.Connection, matches_list: list[dict], mark_announced: bool = False) -> None:
+def matches_public_filter(public_filter: str, won: bool, difficulty: int, hero_damage: int) -> bool:
+    if public_filter == "all":
+        return True
+    if public_filter == "wins":
+        return bool(won)
+    if public_filter == "high_diff":
+        return int(difficulty or 1) >= 4
+    if public_filter == "rare_dmg":
+        return int(hero_damage or 0) >= 400_001
+    if public_filter == "epic_dmg":
+        return int(hero_damage or 0) >= 800_001
+    return True
+
+
+async def _save_event_matches_to_db(db: aiosqlite.Connection, matches_list: list[dict]) -> None:
     for m in matches_list:
         await db.execute(
             """
@@ -488,49 +924,29 @@ async def _save_event_matches_to_db(db: aiosqlite.Connection, matches_list: list
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                m["match_id"],
-                m["steam32"],
-                m["hero_id"],
-                m["won"],
-                m["kills"],
-                m["deaths"],
-                m["assists"],
-                m["duration"],
-                m["start_time"],
+                m["match_id"], m["steam32"], m["hero_id"], m["won"],
+                m["kills"], m["deaths"], m["assists"], m["duration"], m["start_time"],
             ),
         )
-        if mark_announced:
-            await db.execute(
-                "INSERT OR IGNORE INTO announced_matches (match_id, steam32) VALUES (?, ?)",
-                (m["match_id"], m["steam32"]),
-            )
 
 
-async def propagate_shared_match_difficulties() -> int:
-    """
-    Синхронизирует максимальную пройденную сложность между всеми игроками, которые выигрывали
-    совместные ивент-матчи (один и тот же match_id в event_matches с won = 1).
-    Устраняет баг, когда друзья застревали на 1-й сложности («Клоун») при совместном прохождении!
-    """
+async def propagate_shared_match_difficulties(db_path: str | None = None) -> int:
+    db_path = db_path or DB_PATH
+    """Синхронизирует max_diff между всеми игроками, выигравшими общие ивент-матчи."""
     updated_count = 0
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur_u = await db.execute("SELECT steam32, max_diff FROM users WHERE steam32 > 0")
+    async with aiosqlite.connect(db_path) as db:
+        cur_u = await db.execute("SELECT steam32, max_diff FROM players WHERE steam32 > 0")
         diff_map = {int(s32): int(md or 1) for s32, md in await cur_u.fetchall()}
 
-        cur_m = await db.execute(
-            "SELECT match_id, steam32 FROM event_matches WHERE won = 1"
-        )
+        cur_m = await db.execute("SELECT match_id, steam32 FROM event_matches WHERE won = 1")
         by_match: dict[int, list[int]] = {}
         for mid, s32 in await cur_m.fetchall():
             by_match.setdefault(int(mid), []).append(int(s32))
 
-        # Итеративно распространяем max_diff по общим победным матчам
         changed = True
         while changed:
             changed = False
             for mid, players in by_match.items():
-                if len(players) < 2:
-                    continue
                 valid_p = [p for p in players if p in diff_map]
                 if len(valid_p) < 2:
                     continue
@@ -540,23 +956,18 @@ async def propagate_shared_match_difficulties() -> int:
                         diff_map[p] = top_diff
                         changed = True
 
-        # Записываем обновлённые сложности обратно в users
-        cur_u2 = await db.execute("SELECT steam32, max_diff FROM users WHERE steam32 > 0")
+        cur_u2 = await db.execute("SELECT steam32, max_diff FROM players WHERE steam32 > 0")
         for s32, old_d in await cur_u2.fetchall():
             new_d = diff_map.get(int(s32), int(old_d or 1))
             if new_d > int(old_d or 1):
-                await db.execute("UPDATE users SET max_diff = ? WHERE steam32 = ?", (new_d, int(s32)))
+                await db.execute("UPDATE players SET max_diff = ? WHERE steam32 = ?", (new_d, int(s32)))
                 updated_count += 1
         await db.commit()
 
     return updated_count
 
 
-async def parse_recent_event_matches_sample(max_matches: int = 12) -> int:
-    """
-    Догружает детали до N последних нераспарсенных ивент-матчей из event_matches,
-    чтобы наполнять базу онлайн-статистики предметов (Pick% и WR%) реальными матчами режима.
-    """
+async def parse_recent_event_matches_sample(max_matches: int = 10) -> int:
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
             """
@@ -585,128 +996,172 @@ async def parse_recent_event_matches_sample(max_matches: int = 12) -> int:
     return parsed
 
 
-def _merge_heroes_json(old_json: str | None, won_heroes: set[str]) -> str:
-    try:
-        existing = set(json.loads(old_json) if old_json else [])
-    except Exception:
-        existing = set()
-    avail = set(COURIER_HEROES)
-    merged = sorted((existing | won_heroes) & avail)
-    return json.dumps(merged, ensure_ascii=False)
+async def upsert_steam_player(
+    db: aiosqlite.Connection,
+    steam32: int,
+    steam64: int,
+    sync_data: dict,
+    fallback_name: str = "",
+) -> int:
+    cur = await db.execute(
+        "SELECT max_diff, progress_by_diff, persona_name FROM players WHERE steam32 = ?",
+        (steam32,),
+    )
+    row = await cur.fetchone()
+    now_ts = int(time.time())
+    active_ts = max(int(sync_data.get("latest_start_time") or 0), now_ts if sync_data["found_matches"] > 0 else 0)
+    pname = sync_data["persona_name"] or fallback_name or (row[2] if row else "") or f"Игрок #{steam32}"
+
+    if row:
+        curr_diff = max(1, min(5, int(row[0] or 1)))
+        merged_prog = merge_heroes_for_diff(row[1], curr_diff, sync_data["won_hero_names"])
+        await db.execute(
+            """
+            UPDATE players SET
+                steam64 = MAX(steam64, ?),
+                persona_name = CASE WHEN ? != '' THEN ? ELSE persona_name END,
+                wins = MAX(wins, ?),
+                matches = MAX(matches, ?),
+                deaths = MAX(deaths, ?),
+                last_match_id = MAX(last_match_id, ?),
+                last_active_ts = MAX(last_active_ts, ?),
+                last_polled_ts = ?,
+                progress_by_diff = ?
+            WHERE steam32 = ?
+            """,
+            (
+                steam64, pname, pname, sync_data["wins"], sync_data["found_matches"],
+                sync_data["deaths"], sync_data["latest_match_id"], active_ts, now_ts, merged_prog, steam32,
+            ),
+        )
+        return curr_diff
+    else:
+        init_prog = merge_heroes_for_diff("{}", 1, sync_data["won_hero_names"])
+        await db.execute(
+            """
+            INSERT INTO players (
+                steam32, steam64, persona_name, max_diff, wins, matches, deaths,
+                last_match_id, last_active_ts, last_polled_ts, progress_by_diff
+            ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                steam32, steam64, pname, sync_data["wins"], sync_data["found_matches"],
+                sync_data["deaths"], sync_data["latest_match_id"], active_ts, now_ts, init_prog,
+            ),
+        )
+        return 1
 
 
-async def sync_steam_friends_who_played(owner_steam64: int) -> tuple[list[str], str | None]:
+async def sync_steam_friends_for_owner(
+    owner_discord_id: int,
+    owner_steam64: int,
+    is_background: bool = False,
+) -> tuple[list[str], str | None]:
     """
-    Берёт список друзей из Steam, подробно сканирует матчи каждого друга (как и твои — до 100 игр),
-    добавляет ТОЛЬКО друзей, игравших в этот режим, заполняет их закрытых героев и
-    синхронизирует сложность по совместным победным матчам!
+    Безопасно синхронизирует друзей из Steam:
+    1) Проверяет уже известных друзей в первую очередь, а остальных — плавно с паузой (без удара в 429).
+    2) Использует 1 лёгкий запрос на друга вместо 2.
+    3) НИКОГДА не удаляет друзей из-за 429, таймаутов или временно скрытой истории OpenDota!
+       Удаляет авто-связь (is_manual = 0) только если человек реально исчез из списка друзей Steam.
     """
     await ensure_constants()
     friend_steam64_list, err = await fetch_steam_friends(owner_steam64)
     if err:
         return [], err
 
-    targets = friend_steam64_list[:100]
-    sem = asyncio.Semaphore(6)
+    all_steam_friends_32 = {steam64_to_32(f64) for f64 in friend_steam64_list}
+
+    # Загружаем уже известных друзей этого пользователя, чтобы проверять их в первую очередь
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur_known = await db.execute(
+            "SELECT friend_steam32 FROM user_friends WHERE owner_discord_id = ?",
+            (owner_discord_id,),
+        )
+        known_friends_32 = {int(r[0]) for r in await cur_known.fetchall()}
+
+    # Приоритетная сортировка: сначала уже известные друзья из режима, затем остальные друзья Steam
+    known_targets = [f64 for f64 in friend_steam64_list if steam64_to_32(f64) in known_friends_32]
+    unknown_targets = [f64 for f64 in friend_steam64_list if steam64_to_32(f64) not in known_friends_32]
+
+    # В фоне не сжигаем весь бесплатный лимит OpenDota (60 req/min)
+    if is_background:
+        unknown_cap = 10 if not OPENDOTA_API_KEY else 40
+    else:
+        unknown_cap = 35 if not OPENDOTA_API_KEY else 100
+
+    targets = known_targets + unknown_targets[:unknown_cap]
+    pace_sec = 0.25 if OPENDOTA_API_KEY else 1.05
+
+    results = []
+    hit_rate_limit = False
     timeout = aiohttp.ClientTimeout(total=14)
 
-    async def check_one_friend(session: aiohttp.ClientSession, f64: int):
-        f32 = steam64_to_32(f64)
-        async with sem:
-            info = await fetch_opendota_profile_and_matches(f32, session=session, fetch_profile=False, limit=100)
-            return f64, f32, info
-
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        results = await asyncio.gather(*(check_one_friend(session, f64) for f64 in targets))
+        for idx, f64 in enumerate(targets):
+            f32 = steam64_to_32(f64)
+            info = await fetch_opendota_profile_and_matches(
+                f32, session=session, fetch_profile=False, limit=100, lightweight=True
+            )
+            if info.get("rate_limited"):
+                hit_rate_limit = True
+                break
+            results.append((f64, f32, info))
+            if idx < len(targets) - 1:
+                await asyncio.sleep(pace_sec)
 
-    valid_friends_32: set[int] = set()
     added_or_updated: list[str] = []
 
     async with aiosqlite.connect(DB_PATH) as db:
         for f64, f32, info in results:
-            if info["found_matches"] <= 0:
+            if info.get("rate_limited") or info.get("had_error") or info["found_matches"] <= 0:
                 continue
 
-            valid_friends_32.add(f32)
             name = info["persona_name"] or f"Друг #{f32}"
+            await upsert_steam_player(db, f32, f64, info, fallback_name=name)
+            await _save_event_matches_to_db(db, info["event_matches"])
 
-            cur_chk = await db.execute(
-                "SELECT discord_id, is_manual, courier_heroes, last_match_id FROM users WHERE steam32 = ?",
-                (f32,),
+            await db.execute(
+                """
+                INSERT INTO user_friends (owner_discord_id, friend_steam32, custom_name, is_manual)
+                VALUES (?, ?, '', 0)
+                ON CONFLICT(owner_discord_id, friend_steam32) DO NOTHING
+                """,
+                (owner_discord_id, f32),
             )
-            existing = await cur_chk.fetchone()
-
-            if existing:
-                d_id, is_manual, old_heroes_json, old_last = existing
-                merged_heroes = _merge_heroes_json(old_heroes_json, info["won_hero_names"])
-                await db.execute(
-                    """
-                    UPDATE users SET
-                        discord_name = CASE WHEN ? = 0 AND ? IS NOT NULL THEN ? ELSE discord_name END,
-                        wins = MAX(wins, ?),
-                        matches = MAX(matches, ?),
-                        deaths = MAX(deaths, ?),
-                        last_match_id = MAX(last_match_id, ?),
-                        courier_heroes = ?
-                    WHERE steam32 = ?
-                    """,
-                    (
-                        is_manual,
-                        info["persona_name"],
-                        name,
-                        info["wins"],
-                        info["found_matches"],
-                        info["deaths"],
-                        info["latest_match_id"],
-                        merged_heroes,
-                        f32,
-                    ),
-                )
-                await _save_event_matches_to_db(db, info["event_matches"], mark_announced=(old_last == 0))
-            else:
-                merged_heroes = _merge_heroes_json("[]", info["won_hero_names"])
-                await db.execute(
-                    """
-                    INSERT INTO users (
-                        discord_id, discord_name, steam64, steam32, max_diff,
-                        wins, matches, deaths, last_match_id, courier_heroes, is_manual
-                    )
-                    VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 0)
-                    """,
-                    (
-                        -f32,
-                        name,
-                        f64,
-                        f32,
-                        info["wins"],
-                        info["found_matches"],
-                        info["deaths"],
-                        info["latest_match_id"],
-                        merged_heroes,
-                    ),
-                )
-                await _save_event_matches_to_db(db, info["event_matches"], mark_announced=True)
-
             added_or_updated.append(f"**{name}** ({info['found_matches']} игр)")
 
-        cur_auto = await db.execute(
-            "SELECT discord_id, steam32 FROM users WHERE discord_id < 0 AND COALESCE(is_manual, 0) = 0"
-        )
-        auto_rows = await cur_auto.fetchall()
-        for d_id, s32 in auto_rows:
-            if s32 not in valid_friends_32:
-                await db.execute("DELETE FROM users WHERE discord_id = ?", (d_id,))
+        # Удаляем авто-друга ТОЛЬКО если он реально исчез из списка друзей Steam (и список Steam не пустой)!
+        # Ошибки OpenDota, 429 и нулевые ответы НИКОГДА не стирают сохранённых друзей.
+        if all_steam_friends_32:
+            cur_auto = await db.execute(
+                "SELECT friend_steam32 FROM user_friends WHERE owner_discord_id = ? AND is_manual = 0",
+                (owner_discord_id,),
+            )
+            for (f_s32,) in await cur_auto.fetchall():
+                if int(f_s32) not in all_steam_friends_32:
+                    await db.execute(
+                        "DELETE FROM user_friends WHERE owner_discord_id = ? AND friend_steam32 = ? AND is_manual = 0",
+                        (owner_discord_id, int(f_s32)),
+                    )
 
         await db.commit()
 
-    # Синхронизируем сложности по совместным победным матчам и догружаем выборку матчей для онлайн-меты
     await propagate_shared_match_difficulties()
-    asyncio.create_task(parse_recent_event_matches_sample(max_matches=10))
+    if not hit_rate_limit:
+        asyncio.create_task(parse_recent_event_matches_sample(max_matches=6))
+
+    if hit_rate_limit and not added_or_updated:
+        return [], (
+            "OpenDota временно ограничил число запросов (`429 Too Many Requests`). "
+            "Твой текущий список друзей сохранён без изменений — попробуй нажать обновление через 1–2 минуты."
+        )
 
     return added_or_updated, None
 
 
-# --- МОДАЛЬНОЕ ОКНО ПРИВЯЗКИ СВОЕГО STEAM ---
+# ==============================================================================
+# МОДАЛЬНЫЕ ОКНА: ПРИВЯЗКА STEAM, ДОБАВЛЕНИЕ ДРУГА, ЗАПИСЬ ЗАБЕГА
+# ==============================================================================
 class LinkSteamModal(discord.ui.Modal, title="Привязка твоего аккаунта Steam"):
     steam_input = discord.ui.TextInput(
         label="Вставь Friend ID из Dota 2, SteamID64 или ссылку",
@@ -718,6 +1173,8 @@ class LinkSteamModal(discord.ui.Modal, title="Привязка твоего ак
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
         await ensure_constants()
+        old_key, _, _, _, _ = await ensure_discord_account(interaction.user, interaction.guild_id)
+
         resolved = await resolve_steam_ids(self.steam_input.value)
         if not resolved:
             await interaction.followup.send(
@@ -729,75 +1186,70 @@ class LinkSteamModal(discord.ui.Modal, title="Привязка твоего ак
 
         steam64, steam32 = resolved
         sync_data = await fetch_opendota_profile_and_matches(steam32, fetch_profile=True, limit=100)
-        display_name = interaction.user.display_name
 
         async with aiosqlite.connect(DB_PATH) as db:
-            cur_old = await db.execute(
-                "SELECT max_diff, wins, matches, deaths, courier_heroes FROM users WHERE steam32 = ? AND discord_id != ?",
-                (steam32, interaction.user.id),
-            )
-            old_row = await cur_old.fetchone()
-
-            if old_row:
-                max_diff, old_wins, old_matches, old_deaths, courier_heroes = old_row
-                await db.execute("DELETE FROM users WHERE steam32 = ? AND discord_id != ?", (steam32, interaction.user.id))
-            else:
-                cur_me = await db.execute(
-                    "SELECT max_diff, wins, matches, deaths, courier_heroes FROM users WHERE discord_id = ?",
-                    (interaction.user.id,),
+            old_synth_row = None
+            if old_key < 0:
+                cur_s = await db.execute(
+                    "SELECT max_diff, wins, matches, deaths, progress_by_diff FROM players WHERE steam32 = ?",
+                    (old_key,),
                 )
-                me_row = await cur_me.fetchone()
-                if me_row:
-                    max_diff, old_wins, old_matches, old_deaths, courier_heroes = me_row
-                else:
-                    max_diff, old_wins, old_matches, old_deaths, courier_heroes = 1, 0, 0, 0, "[]"
+                old_synth_row = await cur_s.fetchone()
 
-            merged_heroes = _merge_heroes_json(courier_heroes, sync_data["won_hero_names"])
-            wins = max(old_wins, sync_data["wins"])
-            matches = max(old_matches, sync_data["found_matches"])
-            deaths = max(old_deaths, sync_data["deaths"])
-            latest_id = sync_data["latest_match_id"]
+            await upsert_steam_player(db, steam32, steam64, sync_data, fallback_name=interaction.user.display_name)
+            if old_synth_row:
+                cur_new = await db.execute(
+                    "SELECT max_diff, wins, matches, deaths, progress_by_diff FROM players WHERE steam32 = ?",
+                    (steam32,),
+                )
+                nr = await cur_new.fetchone()
+                merged_diff = max(int(old_synth_row[0] or 1), int(nr[0] or 1))
+                merged_prog = merge_progress_maps(old_synth_row[4], nr[4])
+                await db.execute(
+                    """
+                    UPDATE players SET
+                        max_diff = ?,
+                        wins = MAX(wins, ?),
+                        matches = MAX(matches, ?),
+                        deaths = MAX(deaths, ?),
+                        progress_by_diff = ?
+                    WHERE steam32 = ?
+                    """,
+                    (merged_diff, old_synth_row[1], old_synth_row[2], old_synth_row[3], merged_prog, steam32),
+                )
+                await db.execute("DELETE FROM players WHERE steam32 = ?", (old_key,))
 
             await db.execute(
-                """
-                INSERT INTO users (discord_id, discord_name, steam64, steam32, max_diff, wins, matches, deaths, last_match_id, courier_heroes, is_manual)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-                ON CONFLICT(discord_id) DO UPDATE SET
-                    discord_name = excluded.discord_name,
-                    steam64 = excluded.steam64,
-                    steam32 = excluded.steam32,
-                    wins = MAX(users.wins, excluded.wins),
-                    matches = MAX(users.matches, excluded.matches),
-                    deaths = MAX(users.deaths, excluded.deaths),
-                    last_match_id = MAX(users.last_match_id, excluded.last_match_id),
-                    courier_heroes = excluded.courier_heroes,
-                    is_manual = 1
-                """,
-                (interaction.user.id, display_name, steam64, steam32, max_diff, wins, matches, deaths, latest_id, merged_heroes),
+                "UPDATE discord_accounts SET steam32 = ?, discord_name = ? WHERE discord_id = ?",
+                (steam32, interaction.user.display_name, interaction.user.id),
             )
-            await _save_event_matches_to_db(db, sync_data["event_matches"], mark_announced=True)
+            await db.execute(
+                "DELETE FROM user_friends WHERE owner_discord_id = ? AND friend_steam32 = ?",
+                (interaction.user.id, steam32),
+            )
+            await _save_event_matches_to_db(db, sync_data["event_matches"])
             await db.commit()
 
-        friends_found, friends_err = await sync_steam_friends_who_played(steam64)
-
+        friends_found, friends_err = await sync_steam_friends_for_owner(interaction.user.id, steam64)
         dota_nick = f" ({sync_data['persona_name']})" if sync_data["persona_name"] else ""
+
         if friends_err:
             friends_note = f"\n👥 Друзья Steam: ⚠️ {friends_err}"
         elif friends_found:
             friends_note = (
-                f"\n👥 Найдено друзей из Steam, игравших в режим: **{len(friends_found)}** "
+                f"\n👥 Подтянуто твоих друзей из Steam, игравших в режим: **{len(friends_found)}** "
                 f"({', '.join(friends_found[:5])}{'...' if len(friends_found) > 5 else ''})"
             )
         else:
             friends_note = (
-                "\n👥 Среди открытых друзей в Steam пока не найдено публичных матчей этого режима "
+                "\n👥 Среди открытых друзей в Steam пока не найдено публичных матчей режима "
                 "(можно добавить друга вручную кнопкой **«➕ Добавить друга»**)."
             )
 
         note = (
-            f"Найдено твоих матчей режима: **{sync_data['found_matches']}** (побед на героях: **{len(sync_data['won_hero_names'])}**)."
+            f"Найдено твоих матчей режима: **{sync_data['found_matches']}**."
             if sync_data["found_matches"] > 0
-            else "⚠️ В OpenDota пока не видно твоих матчей этого режима (проверь галочку «Общедоступная история матчей» в Dota 2 или записывай забеги вручную)."
+            else "⚠️ В OpenDota пока не видно твоих матчей режима (проверь «Общедоступную историю матчей» в Dota 2 или записывай забеги вручную)."
         )
 
         await interaction.followup.send(
@@ -807,8 +1259,7 @@ class LinkSteamModal(discord.ui.Modal, title="Привязка твоего ак
         )
 
 
-# --- МОДАЛЬНОЕ ОКНО РУЧНОГО ДОБАВЛЕНИЯ ДРУГА ---
-class AddFriendModal(discord.ui.Modal, title="Добавить друга в Топ сервера"):
+class AddFriendModal(discord.ui.Modal, title="Добавить друга в свой список"):
     friend_name = discord.ui.TextInput(
         label="Ник друга (необязательно — подтянем из Steam)",
         placeholder="Например: Дима / Nagibator2000",
@@ -825,79 +1276,49 @@ class AddFriendModal(discord.ui.Modal, title="Добавить друга в Т�
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
         await ensure_constants()
+        my_s32, _, _, _, _ = await ensure_discord_account(interaction.user, interaction.guild_id)
+
         resolved = await resolve_steam_ids(self.friend_steam.value)
         if not resolved:
             await interaction.followup.send(
-                "❌ Не удалось распознать ID друга. Вставь его **Friend ID** из Dota 2 (цифры из профиля), **SteamID64** или ссылку.",
+                "❌ Не удалось распознать ID друга. Вставь его **Friend ID** из Dota 2, **SteamID64** или ссылку.",
                 ephemeral=True,
             )
             return
 
         steam64, steam32 = resolved
+        if steam32 == my_s32:
+            await interaction.followup.send("ℹ️ Это твой собственный аккаунт — его не нужно добавлять в друзья.", ephemeral=True)
+            return
+
         sync_data = await fetch_opendota_profile_and_matches(steam32, fetch_profile=True, limit=100)
-        name = self.friend_name.value.strip() or sync_data["persona_name"] or f"Игрок #{steam32}"
+        custom_nm = self.friend_name.value.strip()
+        disp_name = custom_nm or sync_data["persona_name"] or f"Игрок #{steam32}"
 
         async with aiosqlite.connect(DB_PATH) as db:
-            cur_exist = await db.execute(
-                "SELECT discord_id, courier_heroes FROM users WHERE steam32 = ?", (steam32,)
+            await upsert_steam_player(db, steam32, steam64, sync_data, fallback_name=disp_name)
+            await _save_event_matches_to_db(db, sync_data["event_matches"])
+            await db.execute(
+                """
+                INSERT INTO user_friends (owner_discord_id, friend_steam32, custom_name, is_manual)
+                VALUES (?, ?, ?, 1)
+                ON CONFLICT(owner_discord_id, friend_steam32) DO UPDATE SET
+                    custom_name = CASE WHEN excluded.custom_name != '' THEN excluded.custom_name ELSE user_friends.custom_name END,
+                    is_manual = 1
+                """,
+                (interaction.user.id, steam32, custom_nm),
             )
-            exist = await cur_exist.fetchone()
-            if exist:
-                merged_heroes = _merge_heroes_json(exist[1], sync_data["won_hero_names"])
-                await db.execute(
-                    """
-                    UPDATE users SET
-                        discord_name = ?,
-                        wins = MAX(wins, ?),
-                        matches = MAX(matches, ?),
-                        deaths = MAX(deaths, ?),
-                        last_match_id = MAX(last_match_id, ?),
-                        courier_heroes = ?,
-                        is_manual = 1
-                    WHERE steam32 = ?
-                    """,
-                    (
-                        name,
-                        sync_data["wins"],
-                        sync_data["found_matches"],
-                        sync_data["deaths"],
-                        sync_data["latest_match_id"],
-                        merged_heroes,
-                        steam32,
-                    ),
-                )
-            else:
-                merged_heroes = _merge_heroes_json("[]", sync_data["won_hero_names"])
-                await db.execute(
-                    """
-                    INSERT INTO users (discord_id, discord_name, steam64, steam32, max_diff, wins, matches, deaths, last_match_id, courier_heroes, is_manual)
-                    VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 1)
-                    """,
-                    (
-                        -steam32,
-                        name,
-                        steam64,
-                        steam32,
-                        sync_data["wins"],
-                        sync_data["found_matches"],
-                        sync_data["deaths"],
-                        sync_data["latest_match_id"],
-                        merged_heroes,
-                    ),
-                )
-            await _save_event_matches_to_db(db, sync_data["event_matches"], mark_announced=True)
             await db.commit()
 
         await propagate_shared_match_difficulties()
 
         await interaction.followup.send(
-            f"✅ Друг **{name}** (`ID: {steam32}`) добавлен в **Топ друзей** и список сравнения!\n"
-            f"Найдено матчей режима: **{sync_data['found_matches']}** (героев с победами: **{len(sync_data['won_hero_names'])}**).",
+            f"✅ Друг **{disp_name}** (`ID: {steam32}`) добавлен в **твой личный список друзей**!\n"
+            f"Найдено матчей режима: **{sync_data['found_matches']}**.",
             ephemeral=True,
         )
 
 
-# --- МОДАЛЬНОЕ ОКНО ЗАПИСИ ЗАБЕГА ВРУЧНУЮ (С ПОДДЕРЖКОЙ ГЕРОЯ И УРОНА ДЛЯ КАРТОЧКИ) ---
 class LogRunModal(discord.ui.Modal, title="Записать результат забега"):
     outcome_input = discord.ui.TextInput(
         label="Результат: 1 (Победа) или 0 (Поражение)",
@@ -935,6 +1356,8 @@ class LogRunModal(discord.ui.Modal, title="Записать результат �
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
+        player_key, _, _, _, _ = await ensure_discord_account(interaction.user, interaction.guild_id)
+
         raw_out = self.outcome_input.value.strip().lower()
         won = 1 if raw_out in ("1", "да", "победа", "win", "w", "+") else 0
 
@@ -962,45 +1385,31 @@ class LogRunModal(discord.ui.Modal, title="Записать результат �
 
         async with aiosqlite.connect(DB_PATH) as db:
             cur = await db.execute(
-                "SELECT max_diff, courier_heroes FROM users WHERE discord_id = ?", (interaction.user.id,)
+                "SELECT max_diff, progress_by_diff FROM players WHERE steam32 = ?", (player_key,)
             )
             row = await cur.fetchone()
-            if not row:
-                init_heroes = [matched_hero_name] if (won and raw_hero and matched_hero_name in COURIER_HEROES) else []
-                await db.execute(
-                    """
-                    INSERT INTO users (discord_id, discord_name, steam64, steam32, max_diff, wins, matches, deaths, courier_heroes, is_manual)
-                    VALUES (?, ?, 0, 0, ?, ?, 1, ?, ?, 1)
-                    """,
-                    (
-                        interaction.user.id,
-                        interaction.user.display_name,
-                        diff if won else 1,
-                        won,
-                        deaths,
-                        json.dumps(init_heroes, ensure_ascii=False),
-                    ),
-                )
-            else:
-                new_max_diff = max(row[0], diff) if won else row[0]
-                merged_h = (
-                    _merge_heroes_json(row[1], {matched_hero_name})
-                    if (won and raw_hero and matched_hero_name in COURIER_HEROES)
-                    else (row[1] or "[]")
-                )
-                await db.execute(
-                    """
-                    UPDATE users SET
-                        discord_name = ?,
-                        max_diff = ?,
-                        wins = wins + ?,
-                        matches = matches + 1,
-                        deaths = deaths + ?,
-                        courier_heroes = ?
-                    WHERE discord_id = ?
-                    """,
-                    (interaction.user.display_name, new_max_diff, won, deaths, merged_h, interaction.user.id),
-                )
+            old_diff = int(row[0] or 1) if row else 1
+            old_prog = row[1] if row else "{}"
+
+            new_max_diff = max(old_diff, diff) if won else old_diff
+            new_prog = (
+                merge_heroes_for_diff(old_prog, diff, {matched_hero_name})
+                if (won and raw_hero and matched_hero_name in COURIER_HEROES)
+                else old_prog
+            )
+            await db.execute(
+                """
+                UPDATE players SET
+                    max_diff = ?,
+                    wins = wins + ?,
+                    matches = matches + 1,
+                    deaths = deaths + ?,
+                    last_active_ts = ?,
+                    progress_by_diff = ?
+                WHERE steam32 = ?
+                """,
+                (new_max_diff, won, deaths, int(time.time()), new_prog, player_key),
+            )
             await db.commit()
 
         await propagate_shared_match_difficulties()
@@ -1034,7 +1443,7 @@ class LogRunModal(discord.ui.Modal, title="Записать результат �
 
 
 # ==============================================================================
-# ИНТЕРФЕЙС: ВИЗУАЛЬНАЯ МЕТА И БИЛДЫ (20 ДОСТУПНЫХ + 9 ГЛАВА 2 + АКТИВНЫЕ КНОПКИ)
+# ИНТЕРФЕЙС: ВИЗУАЛЬНАЯ МЕТА, БИЛДЫ И ПЕРСОНАЛЬНЫЙ ТИР-ЛИСТ СУВЕНИРОВ
 # ==============================================================================
 class AvailableHeroSelect(discord.ui.Select):
     def __init__(self, current_key: str):
@@ -1092,11 +1501,18 @@ class HiddenHeroSelect(discord.ui.Select):
 
 
 class BuildsView(discord.ui.View):
-    def __init__(self, hero_key: str = "largo", mode: str = "meta_build", show_roster: bool = False):
+    def __init__(
+        self,
+        hero_key: str = "largo",
+        mode: str = "meta_build",
+        show_roster: bool = False,
+        show_souvenirs: bool = False,
+    ):
         super().__init__(timeout=300)
         self.hero_key = hero_key
         self.mode = mode
         self.show_roster = show_roster
+        self.show_souvenirs = show_souvenirs
         self.avail_select = AvailableHeroSelect(hero_key)
         self.hidden_select = HiddenHeroSelect(hero_key)
         self.add_item(self.avail_select)
@@ -1109,21 +1525,24 @@ class BuildsView(discord.ui.View):
         for opt in self.hidden_select.options:
             opt.default = (not self.show_roster and opt.value == self.hero_key)
 
-        # Визуальное выделение именно нажатой/активной кнопки синим цветом!
+        on_build = (not self.show_roster and not self.show_souvenirs)
         self.meta_btn.style = (
             discord.ButtonStyle.primary
-            if (not self.show_roster and self.mode == "meta_build")
+            if (on_build and self.mode == "meta_build")
             else discord.ButtonStyle.secondary
         )
         self.save_btn.style = (
             discord.ButtonStyle.primary
-            if (not self.show_roster and self.mode == "save_build")
+            if (on_build and self.mode == "save_build")
+            else discord.ButtonStyle.secondary
+        )
+        self.souvenirs_btn.style = (
+            discord.ButtonStyle.primary
+            if (self.show_souvenirs and not self.show_roster)
             else discord.ButtonStyle.secondary
         )
         self.roster_btn.style = (
-            discord.ButtonStyle.primary
-            if self.show_roster
-            else discord.ButtonStyle.secondary
+            discord.ButtonStyle.primary if self.show_roster else discord.ButtonStyle.secondary
         )
 
     async def render_payload(self, force_meta: bool = False) -> tuple[discord.Embed, discord.File]:
@@ -1139,6 +1558,24 @@ class BuildsView(discord.ui.View):
 
         hero = HERO_BUILDS[self.hero_key]
         is_avail = hero.get("available", True)
+
+        if self.show_souvenirs:
+            png_bytes = await render_souvenirs_card(self.hero_key)
+            filename = f"souvenirs_{self.hero_key}.png"
+            file = discord.File(io.BytesIO(png_bytes), filename=filename)
+            title = (
+                f"🎁 Сувениры: {hero['name']} • Тир-лист S / A / B"
+                if is_avail
+                else f"🔒 ~~{hero['name']}~~ • Сувениры (Глава 2)"
+            )
+            embed = discord.Embed(
+                title=title,
+                color=discord.Color.from_rgb(245, 158, 11) if is_avail else discord.Color.dark_grey(),
+            )
+            embed.set_image(url=f"attachment://{filename}")
+            embed.set_footer(text="Статистика сувениров: BattlePass.ru (41 945+ матчей на «Шут») • Выбери другого героя выше")
+            return embed, file
+
         live_meta = await get_hero_live_meta(self.hero_key, db_path=DB_PATH, force=force_meta)
         png_bytes = await render_build_card(self.hero_key, self.mode, live_meta=live_meta)
         filename = f"build_{self.hero_key}_{self.mode}.png"
@@ -1162,6 +1599,7 @@ class BuildsView(discord.ui.View):
         await interaction.response.defer()
         self.mode = "meta_build"
         self.show_roster = False
+        self.show_souvenirs = False
         self._sync_selects_and_buttons()
         embed, file = await self.render_payload()
         await interaction.edit_original_response(embed=embed, attachments=[file], view=self)
@@ -1171,32 +1609,44 @@ class BuildsView(discord.ui.View):
         await interaction.response.defer()
         self.mode = "save_build"
         self.show_roster = False
+        self.show_souvenirs = False
         self._sync_selects_and_buttons()
         embed, file = await self.render_payload()
         await interaction.edit_original_response(embed=embed, attachments=[file], view=self)
 
-    @discord.ui.button(label="🖼️ Все 29 героев", style=discord.ButtonStyle.secondary, row=2)
+    @discord.ui.button(label="🎁 Сувениры", style=discord.ButtonStyle.secondary, row=2)
+    async def souvenirs_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        self.show_souvenirs = True
+        self.show_roster = False
+        self._sync_selects_and_buttons()
+        embed, file = await self.render_payload()
+        await interaction.edit_original_response(embed=embed, attachments=[file], view=self)
+
+    @discord.ui.button(label="🖼️ Все 29", style=discord.ButtonStyle.secondary, row=2)
     async def roster_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
         self.show_roster = True
+        self.show_souvenirs = False
         self._sync_selects_and_buttons()
         embed, file = await self.render_payload()
         await interaction.edit_original_response(embed=embed, attachments=[file], view=self)
 
-    @discord.ui.button(label="🔄 Онлайн-мета", style=discord.ButtonStyle.secondary, row=2)
+    @discord.ui.button(label="🔄 Мета", style=discord.ButtonStyle.secondary, row=2)
     async def refresh_meta_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
         await ensure_constants(force=True)
         await parse_recent_event_matches_sample(max_matches=6)
         clear_card_cache()
         self.show_roster = False
+        self.show_souvenirs = False
         self._sync_selects_and_buttons()
         embed, file = await self.render_payload(force_meta=True)
         await interaction.edit_original_response(embed=embed, attachments=[file], view=self)
 
 
 # ==============================================================================
-# ИНТЕРФЕЙС: ВИЗУАЛЬНЫЙ КРАФТ РЕЛИКВИЙ (СРАЗУ ОБЩИЙ СПИСОК 21 РЕЛИКВИЙ + ВЫБОР)
+# ИНТЕРФЕЙС: ВИЗУАЛЬНЫЙ КРАФТ РЕЛИКВИЙ (ОБЩИЙ СПИСОК 21 РЕЛИКВИЙ + ВЫБОР)
 # ==============================================================================
 class RelicSelect(discord.ui.Select):
     def __init__(self, current_key: str | None = None):
@@ -1235,9 +1685,7 @@ class CraftView(discord.ui.View):
     def _sync_ui(self):
         for opt in self.relic_select.options:
             opt.default = (not self.show_all and opt.value == self.selected_key)
-        self.all_btn.style = (
-            discord.ButtonStyle.primary if self.show_all else discord.ButtonStyle.secondary
-        )
+        self.all_btn.style = discord.ButtonStyle.primary if self.show_all else discord.ButtonStyle.secondary
 
     async def render_payload(self) -> tuple[discord.Embed, discord.File]:
         if self.show_all or not self.selected_key:
@@ -1270,7 +1718,7 @@ class CraftView(discord.ui.View):
         await interaction.edit_original_response(embed=embed, attachments=[file], view=self)
 
 
-# --- ВСПОМОГАТЕЛЬНАЯ ФУНКЦИЯ: ОТЧЁТ ПО ПОСЛЕДНЕМУ ИВЕНТ-МАТЧУ ИГРОКА ---
+# --- ПОСЛЕДНИЙ МАТЧ ИГРОКА ---
 async def send_latest_match_card(interaction: discord.Interaction, steam32: int, player_name: str, difficulty: int) -> None:
     if not steam32 or steam32 <= 0:
         await interaction.followup.send(
@@ -1287,7 +1735,6 @@ async def send_latest_match_card(interaction: discord.Interaction, steam32: int,
         row = await cur.fetchone()
 
     if not row:
-        # Пробуем подтянуть напрямую из OpenDota
         info = await fetch_opendota_profile_and_matches(steam32, fetch_profile=False, limit=40)
         if not info["event_matches"]:
             await interaction.followup.send(
@@ -1296,7 +1743,7 @@ async def send_latest_match_card(interaction: discord.Interaction, steam32: int,
             )
             return
         async with aiosqlite.connect(DB_PATH) as db:
-            await _save_event_matches_to_db(db, info["event_matches"], mark_announced=True)
+            await _save_event_matches_to_db(db, info["event_matches"])
             await db.commit()
         latest = info["event_matches"][0]
         match_id = latest["match_id"]
@@ -1330,9 +1777,12 @@ async def send_latest_match_card(interaction: discord.Interaction, steam32: int,
     await interaction.followup.send(embed=embed, file=file, ephemeral=True)
 
 
-# --- ИНТЕРФЕЙС: МОЙ ПРОГРЕСС ---
+# ==============================================================================
+# ИНТЕРФЕЙС: МОЙ ПРОГРЕСС (РАЗДЕЛЬНЫЕ СПИСКИ ПО СЛОЖНОСТЯМ + ЛС + ПРИВАТНОСТЬ)
+# ==============================================================================
 class CourierHeroSelect(discord.ui.Select):
-    def __init__(self, completed: list[str]):
+    def __init__(self, completed: list[str], view_diff: int):
+        diff_name = DIFFICULTIES.get(view_diff, "Клоун")
         options = [
             discord.SelectOption(
                 label=hero,
@@ -1343,7 +1793,7 @@ class CourierHeroSelect(discord.ui.Select):
             for hero in COURIER_HEROES
         ]
         super().__init__(
-            placeholder="Отметь героев, на которых закрыт «Арлекин» (20 героев)...",
+            placeholder=f"Отметь закрытых героев на «{diff_name}» ({len(completed)}/20)...",
             min_values=0,
             max_values=len(COURIER_HEROES),
             options=options,
@@ -1352,100 +1802,128 @@ class CourierHeroSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         await interaction.response.defer()
+        view: ProgressView = self.view
         selected = self.values
+
         async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute(
-                "UPDATE users SET courier_heroes = ? WHERE discord_id = ?",
-                (json.dumps(selected, ensure_ascii=False), interaction.user.id),
-            )
-            await db.commit()
             cur = await db.execute(
-                "SELECT max_diff, wins, matches, deaths FROM users WHERE discord_id = ?",
-                (interaction.user.id,),
+                "SELECT max_diff, wins, matches, deaths, progress_by_diff FROM players WHERE steam32 = ?",
+                (view.player_key,),
             )
             row = await cur.fetchone()
+            old_max = int(row[0] or 1) if row else view.max_diff
+            old_prog = row[4] if row else "{}"
 
-        view: ProgressView = self.view
-        view.completed = selected
-        if row:
-            view.max_diff, view.wins, view.matches, view.deaths = row
-        for opt in self.options:
-            opt.default = (opt.value in selected)
-            opt.emoji = "✅" if opt.value in selected else "⬜"
+            new_prog = set_heroes_for_diff(old_prog, view.view_diff, selected)
+            new_max = max(old_max, view.view_diff) if len(selected) > 0 else old_max
+            await db.execute(
+                "UPDATE players SET progress_by_diff = ?, max_diff = ? WHERE steam32 = ?",
+                (new_prog, new_max, view.player_key),
+            )
+            await db.commit()
+            if row:
+                view.wins, view.matches, view.deaths = int(row[1] or 0), int(row[2] or 0), int(row[3] or 0)
+            view.max_diff = new_max
+            view.progress_json = new_prog
+
+        if len(selected) > 0:
+            await propagate_shared_match_difficulties()
+
+        view._rebuild_hero_select()
         embed, file = await view.render_payload()
         await interaction.edit_original_response(embed=embed, attachments=[file], view=view)
 
 
-class DifficultySelect(discord.ui.Select):
-    def __init__(self, current_diff: int):
+class ProgressDifficultySelect(discord.ui.Select):
+    def __init__(self, view_diff: int, progress_json: str):
+        pmap = parse_progress_by_diff(progress_json)
         options = [
             discord.SelectOption(
-                label=f"{lvl}. {name}",
+                label=f"{lvl}. {name} ({len(pmap.get(str(lvl), []))}/{len(COURIER_HEROES)})",
                 value=str(lvl),
-                description=f"Максимальная сложность: {name}",
-                default=(lvl == current_diff),
+                description=f"Показать и отметить героев для сложности «{name}»",
+                default=(lvl == view_diff),
             )
             for lvl, name in DIFFICULTIES.items()
         ]
-        super().__init__(placeholder="Выбери максимальную сложность...", options=options, row=1)
+        super().__init__(placeholder="Выбери сложность для просмотра героев...", options=options, row=1)
 
     async def callback(self, interaction: discord.Interaction):
         await interaction.response.defer()
-        new_diff = int(self.values[0])
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute(
-                "UPDATE users SET max_diff = ? WHERE discord_id = ?",
-                (new_diff, interaction.user.id),
-            )
-            await db.commit()
-            cur = await db.execute(
-                "SELECT courier_heroes, wins, matches, deaths FROM users WHERE discord_id = ?",
-                (interaction.user.id,),
-            )
-            row = await cur.fetchone()
-
-        # Автоматически подтягиваем сложность друзьям, которые выигрывали общие матчи с тобой!
-        await propagate_shared_match_difficulties()
-
         view: ProgressView = self.view
-        view.max_diff = new_diff
-        if row:
-            view.completed = json.loads(row[0]) if row[0] else []
-            view.wins, view.matches, view.deaths = row[1], row[2], row[3]
-        for opt in self.options:
-            opt.default = (int(opt.value) == new_diff)
+        view.view_diff = int(self.values[0])
+        _, _, view.max_diff, view.wins, view.matches, view.deaths, view.progress_json = await get_player_record(view.player_key)
+        view._rebuild_hero_select()
         embed, file = await view.render_payload()
         await interaction.edit_original_response(embed=embed, attachments=[file], view=view)
 
 
 class ProgressView(discord.ui.View):
-    def __init__(self, user: discord.abc.User, completed: list[str], max_diff: int, wins: int, matches: int, deaths: int, steam32: int = 0):
+    def __init__(
+        self,
+        user: discord.abc.User,
+        player_key: int,
+        progress_json: str,
+        max_diff: int,
+        wins: int,
+        matches: int,
+        deaths: int,
+        dm_notify: int = 0,
+        hide_public: int = 0,
+        view_diff: int | None = None,
+    ):
         super().__init__(timeout=300)
         self.user = user
-        self.completed = completed
-        self.max_diff = max_diff
+        self.player_key = player_key
+        self.progress_json = progress_json
+        self.max_diff = max(1, min(5, int(max_diff or 1)))
+        self.view_diff = max(1, min(5, int(view_diff if view_diff is not None else self.max_diff)))
         self.wins = wins
         self.matches = matches
         self.deaths = deaths
-        self.steam32 = steam32
-        self.add_item(CourierHeroSelect(completed))
-        self.add_item(DifficultySelect(max_diff))
+        self.dm_notify = int(dm_notify or 0)
+        self.hide_public = int(hide_public or 0)
+
+        self.hero_select: CourierHeroSelect | None = None
+        self.diff_select: ProgressDifficultySelect | None = None
+        self._rebuild_hero_select()
+        self._sync_toggle_buttons()
+
+    def _rebuild_hero_select(self):
+        if self.hero_select is not None:
+            self.remove_item(self.hero_select)
+        if self.diff_select is not None:
+            self.remove_item(self.diff_select)
+        completed = get_heroes_for_diff(self.progress_json, self.view_diff)
+        self.hero_select = CourierHeroSelect(completed, self.view_diff)
+        self.diff_select = ProgressDifficultySelect(self.view_diff, self.progress_json)
+        self.add_item(self.hero_select)
+        self.add_item(self.diff_select)
+
+    def _sync_toggle_buttons(self):
+        self.dm_btn.label = "📩 ЛС по друзьям: ВКЛ" if self.dm_notify else "📩 ЛС по друзьям: ВЫКЛ"
+        self.dm_btn.style = discord.ButtonStyle.success if self.dm_notify else discord.ButtonStyle.secondary
+        self.privacy_btn.label = "🙈 Скрыт в общем чате" if self.hide_public else "👁️ Виден в общем чате"
+        self.privacy_btn.style = discord.ButtonStyle.danger if self.hide_public else discord.ButtonStyle.secondary
 
     async def render_payload(self) -> tuple[discord.Embed, discord.File]:
+        completed = get_heroes_for_diff(self.progress_json, self.view_diff)
         png_bytes = await render_progress_card(
             self.user.display_name,
-            self.completed,
+            completed,
             self.max_diff,
             self.wins,
             self.matches,
             self.deaths,
+            view_diff=self.view_diff,
         )
-        file = discord.File(io.BytesIO(png_bytes), filename="progress.png")
+        file = discord.File(io.BytesIO(png_bytes), filename=f"progress_d{self.view_diff}.png")
+        diff_name = DIFFICULTIES.get(self.view_diff, "Клоун")
         embed = discord.Embed(
-            title=f"🎫 Прогресс: {self.user.display_name}",
+            title=f"🎫 Прогресс: {self.user.display_name} • {self.view_diff}. {diff_name}",
             color=discord.Color.green(),
         )
-        embed.set_image(url="attachment://progress.png")
+        embed.set_image(url=f"attachment://progress_d{self.view_diff}.png")
         return embed, file
 
     @discord.ui.button(label="📝 Записать забег", style=discord.ButtonStyle.primary, row=2)
@@ -1455,196 +1933,243 @@ class ProgressView(discord.ui.View):
     @discord.ui.button(label="📋 Последний матч", style=discord.ButtonStyle.secondary, row=2)
     async def last_match_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
-        await send_latest_match_card(interaction, self.steam32, self.user.display_name, self.max_diff)
+        await send_latest_match_card(interaction, self.player_key, self.user.display_name, self.max_diff)
 
-    @discord.ui.button(label="🔄 Синхронизировать Dota", style=discord.ButtonStyle.secondary, row=2)
+    @discord.ui.button(label="🏆 Задать как макс.", style=discord.ButtonStyle.secondary, row=2)
+    async def set_max_diff_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        self.max_diff = self.view_diff
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                "UPDATE players SET max_diff = ? WHERE steam32 = ?",
+                (self.max_diff, self.player_key),
+            )
+            await db.commit()
+        await propagate_shared_match_difficulties()
+        embed, file = await self.render_payload()
+        await interaction.edit_original_response(embed=embed, attachments=[file], view=self)
+
+    @discord.ui.button(label="🔄 Синхронизировать", style=discord.ButtonStyle.secondary, row=2)
     async def sync_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
         await ensure_constants()
+        if self.player_key <= 0:
+            await interaction.followup.send("Сначала привяжи Steam через **«🔗 Привязать Steam»**.", ephemeral=True)
+            return
+
         async with aiosqlite.connect(DB_PATH) as db:
-            cur = await db.execute(
-                "SELECT steam64, steam32, courier_heroes FROM users WHERE discord_id = ?",
-                (interaction.user.id,),
-            )
+            cur = await db.execute("SELECT steam64 FROM players WHERE steam32 = ?", (self.player_key,))
             row = await cur.fetchone()
-            if not row or not row[1]:
-                await interaction.followup.send("Сначала привяжи Steam через **«🔗 Привязать Steam»**.", ephemeral=True)
-                return
-            steam64, steam32, old_heroes = row[0], row[1], row[2]
-            sync_data = await fetch_opendota_profile_and_matches(steam32, fetch_profile=True, limit=100)
-            merged_heroes = _merge_heroes_json(old_heroes, sync_data["won_hero_names"])
-            await db.execute(
-                """
-                UPDATE users SET
-                    wins = MAX(wins, ?),
-                    matches = MAX(matches, ?),
-                    deaths = MAX(deaths, ?),
-                    last_match_id = MAX(last_match_id, ?),
-                    courier_heroes = ?
-                WHERE discord_id = ?
-                """,
-                (
-                    sync_data["wins"],
-                    sync_data["found_matches"],
-                    sync_data["deaths"],
-                    sync_data["latest_match_id"],
-                    merged_heroes,
-                    interaction.user.id,
-                ),
-            )
-            await _save_event_matches_to_db(db, sync_data["event_matches"], mark_announced=True)
+            steam64 = int(row[0] or steam32_to_64(self.player_key)) if row else steam32_to_64(self.player_key)
+
+            sync_data = await fetch_opendota_profile_and_matches(self.player_key, fetch_profile=True, limit=100)
+            await upsert_steam_player(db, self.player_key, steam64, sync_data, fallback_name=interaction.user.display_name)
+            await _save_event_matches_to_db(db, sync_data["event_matches"])
             await db.commit()
 
-        friends_found, friends_err = await sync_steam_friends_who_played(steam64)
+        friends_found, friends_err = await sync_steam_friends_for_owner(interaction.user.id, steam64)
         synced_diffs = await propagate_shared_match_difficulties()
         if friends_err:
             friends_txt = f"\n👥 Друзья Steam: ⚠️ {friends_err}"
         elif friends_found:
-            friends_txt = f"\n👥 Друзей из Steam, игравших в режим: **{len(friends_found)}** (синхронизировано сложностей по общим играм: **{synced_diffs}**)."
+            friends_txt = f"\n👥 Твоих друзей из Steam, игравших в режим: **{len(friends_found)}** (синхронизировано сложностей: **{synced_diffs}**)."
         else:
             friends_txt = ""
 
         await interaction.followup.send(
-            f"🔄 Синхронизация завершена! Твоих матчей режима: **{sync_data['found_matches']}** "
-            f"(закрытых героев: **{len(json.loads(merged_heroes))}**).{friends_txt}",
+            f"🔄 Синхронизация завершена! Твоих матчей режима: **{sync_data['found_matches']}**.{friends_txt}",
             ephemeral=True,
         )
 
+    @discord.ui.button(label="📩 ЛС по друзьям: ВЫКЛ", style=discord.ButtonStyle.secondary, row=3)
+    async def dm_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        new_val = 0 if self.dm_notify else 1
 
-# --- ИНТЕРФЕЙС: ПРОГРЕСС ДРУЗЕЙ ---
+        if new_val == 1:
+            try:
+                await interaction.user.send(
+                    "✅ **Личные уведомления Balagan-bot включены!**\n"
+                    "Сюда будут приходить карточки завершённых матчей **строго твоих друзей** из Steam и вручную добавленных игроков. "
+                    "Отключить можно в любой момент в разделе **«🎫 Мой прогресс»**."
+                )
+            except discord.Forbidden:
+                await interaction.followup.send(
+                    "❌ Не удалось отправить сообщение в ЛС. Открой **«Личные сообщения от участников сервера»** в настройках приватности Discord и попробуй снова.",
+                    ephemeral=True,
+                )
+                return
+            except Exception:
+                pass
+
+        self.dm_notify = new_val
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                "UPDATE discord_accounts SET dm_friends_notify = ? WHERE discord_id = ?",
+                (self.dm_notify, interaction.user.id),
+            )
+            await db.commit()
+        self._sync_toggle_buttons()
+        await interaction.edit_original_response(view=self)
+
+    @discord.ui.button(label="👁️ Виден в общем чате", style=discord.ButtonStyle.secondary, row=3)
+    async def privacy_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        self.hide_public = 0 if self.hide_public else 1
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                "UPDATE discord_accounts SET hide_in_public = ? WHERE discord_id = ?",
+                (self.hide_public, interaction.user.id),
+            )
+            await db.commit()
+        self._sync_toggle_buttons()
+        await interaction.edit_original_response(view=self)
+
+
+# ==============================================================================
+# ИНТЕРФЕЙС: ПРОГРЕСС ДРУЗЕЙ (СТРОГО ЛИЧНЫЕ ДРУЗЬЯ + ПЕРЕКЛЮЧЕНИЕ СЛОЖНОСТЕЙ)
+# ==============================================================================
 class FriendProgressSelect(discord.ui.Select):
-    def __init__(self, friends: list, selected_id: int):
+    def __init__(self, friends: list, selected_s32: int):
         options = []
-        for f_id, name, steam32, max_diff, wins, matches, deaths, courier_json in friends[:25]:
-            done = len(json.loads(courier_json)) if courier_json else 0
+        for s32, name, max_diff, wins, matches, deaths, prog_json in friends[:25]:
+            done = len(get_heroes_for_diff(prog_json, max_diff))
             diff_name = DIFFICULTIES.get(max_diff, "Клоун")
             options.append(
                 discord.SelectOption(
                     label=f"{name} • {diff_name} ({done}/{len(COURIER_HEROES)})"[:100],
-                    value=str(f_id),
+                    value=str(s32),
                     description=f"WR: {int((wins / matches) * 100) if matches > 0 else 0}% ({wins}/{matches}) • Смертей: {deaths}",
-                    default=(f_id == selected_id),
+                    default=(s32 == selected_s32),
                 )
             )
-        super().__init__(placeholder="Выбери друга для просмотра его прогресса...", options=options, row=0)
+        super().__init__(placeholder="Выбери своего друга для просмотра прогресса...", options=options, row=0)
 
     async def callback(self, interaction: discord.Interaction):
         await interaction.response.defer()
         view: FriendProgressView = self.view
-        view.selected_id = int(self.values[0])
-        view._sync_selects()
+        view.selected_s32 = int(self.values[0])
+        sel = view._get_selected()
+        view.view_diff = sel[2]
+        view._rebuild_selects()
         embed, file = await view.render_payload()
         await interaction.edit_original_response(embed=embed, attachments=[file], view=view)
 
 
 class FriendDifficultySelect(discord.ui.Select):
-    def __init__(self, current_diff: int):
+    def __init__(self, view_diff: int, progress_json: str):
+        pmap = parse_progress_by_diff(progress_json)
         options = [
             discord.SelectOption(
-                label=f"Сложность друга: {lvl}. {name}",
+                label=f"{lvl}. {name} ({len(pmap.get(str(lvl), []))}/{len(COURIER_HEROES)})",
                 value=str(lvl),
-                description=f"Установить другу сложность: {name}",
-                default=(lvl == current_diff),
+                description=f"Показать закрытых героев друга на сложности «{name}»",
+                default=(lvl == view_diff),
             )
             for lvl, name in DIFFICULTIES.items()
         ]
-        super().__init__(placeholder="Изменить сложность выбранного друга...", options=options, row=1)
+        super().__init__(placeholder="Выбери сложность для просмотра героев друга...", options=options, row=1)
 
     async def callback(self, interaction: discord.Interaction):
         await interaction.response.defer()
-        new_diff = int(self.values[0])
         view: FriendProgressView = self.view
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute(
-                "UPDATE users SET max_diff = ? WHERE discord_id = ?",
-                (new_diff, view.selected_id),
-            )
-            await db.commit()
-            cur = await db.execute(
-                "SELECT discord_id, discord_name, steam32, max_diff, wins, matches, deaths, courier_heroes FROM users WHERE discord_id != ?",
-                (interaction.user.id,),
-            )
-            view.friends = await cur.fetchall()
-        await propagate_shared_match_difficulties()
-        view._sync_selects()
+        view.view_diff = int(self.values[0])
+        view.friends = await get_user_friends_records(interaction.user.id)
+        view._rebuild_selects()
         embed, file = await view.render_payload()
         await interaction.edit_original_response(embed=embed, attachments=[file], view=view)
 
 
 class FriendProgressView(discord.ui.View):
-    def __init__(self, friends: list, selected_id: int, viewer_id: int, avatar_url: str):
+    def __init__(self, friends: list, selected_s32: int, viewer_id: int, avatar_url: str):
         super().__init__(timeout=300)
         self.friends = friends
-        self.selected_id = selected_id
+        self.selected_s32 = selected_s32
         self.viewer_id = viewer_id
         self.avatar_url = avatar_url
-        self.friend_select = FriendProgressSelect(friends, selected_id)
-        self.diff_select = FriendDifficultySelect(self._get_selected()[3])
-        self.add_item(self.friend_select)
-        self.add_item(self.diff_select)
+        self.view_diff = self._get_selected()[2]
+        self.friend_select: FriendProgressSelect | None = None
+        self.diff_select: FriendDifficultySelect | None = None
+        self._rebuild_selects()
 
     def _get_selected(self):
         for f in self.friends:
-            if f[0] == self.selected_id:
+            if f[0] == self.selected_s32:
                 return f
         return self.friends[0]
 
-    def _sync_selects(self):
+    def _rebuild_selects(self):
+        if self.friend_select is not None:
+            self.remove_item(self.friend_select)
+        if self.diff_select is not None:
+            self.remove_item(self.diff_select)
         sel = self._get_selected()
-        for opt in self.friend_select.options:
-            opt.default = (int(opt.value) == self.selected_id)
-        for opt in self.diff_select.options:
-            opt.default = (int(opt.value) == sel[3])
+        self.friend_select = FriendProgressSelect(self.friends, self.selected_s32)
+        self.diff_select = FriendDifficultySelect(self.view_diff, sel[6])
+        self.add_item(self.friend_select)
+        self.add_item(self.diff_select)
 
     async def render_payload(self) -> tuple[discord.Embed, discord.File]:
-        f_id, name, steam32, max_diff, wins, matches, deaths, courier_json = self._get_selected()
-        completed = json.loads(courier_json) if courier_json else []
-        png_bytes = await render_progress_card(name, completed, max_diff, wins, matches, deaths)
-        file = discord.File(io.BytesIO(png_bytes), filename="friend_progress.png")
-        id_label = f" • ID: {steam32}" if steam32 and steam32 > 0 else ""
+        s32, name, max_diff, wins, matches, deaths, prog_json = self._get_selected()
+        completed = get_heroes_for_diff(prog_json, self.view_diff)
+        png_bytes = await render_progress_card(
+            name, completed, max_diff, wins, matches, deaths, view_diff=self.view_diff
+        )
+        file = discord.File(io.BytesIO(png_bytes), filename=f"friend_prog_d{self.view_diff}.png")
+        diff_name = DIFFICULTIES.get(self.view_diff, "Клоун")
         embed = discord.Embed(
-            title=f"👥 Прогресс друга: {name}{id_label}",
+            title=f"👥 Прогресс друга: {name} • {self.view_diff}. {diff_name}",
             color=discord.Color.blurple(),
         )
-        embed.set_image(url="attachment://friend_progress.png")
+        embed.set_image(url=f"attachment://friend_prog_d{self.view_diff}.png")
         return embed, file
 
     @discord.ui.button(label="⚔️ Сравнить со мной", style=discord.ButtonStyle.primary, row=2)
     async def compare_me_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
-        async with aiosqlite.connect(DB_PATH) as db:
-            cur = await db.execute(
-                "SELECT discord_id, discord_name, steam32, max_diff, wins, matches, deaths, courier_heroes FROM users WHERE discord_id = ?",
-                (interaction.user.id,),
-            )
-            me = await cur.fetchone()
-        if not me:
-            me = (interaction.user.id, interaction.user.display_name, 0, 1, 0, 0, 0, "[]")
+        my_key, my_name, _, _, _ = await ensure_discord_account(interaction.user, interaction.guild_id)
+        me_rec = await get_player_record(my_key)
+        me_tuple = (me_rec[0], my_name, me_rec[2], me_rec[3], me_rec[4], me_rec[5], me_rec[6])
         friend = self._get_selected()
-        view = CompareView(me, self.friends, friend[0], interaction.user.display_avatar.url)
+        view = CompareView(me_tuple, self.friends, friend[0], view_diff=self.view_diff)
         embed, file = await view.render_payload()
         await interaction.edit_original_response(embed=embed, attachments=[file], view=view)
 
     @discord.ui.button(label="📋 Последний матч друга", style=discord.ButtonStyle.secondary, row=2)
     async def friend_last_match_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
-        _, name, steam32, max_diff, _, _, _, _ = self._get_selected()
-        await send_latest_match_card(interaction, steam32, name, max_diff)
+        s32, name, max_diff, _, _, _, _ = self._get_selected()
+        await send_latest_match_card(interaction, s32, name, max_diff)
+
+    @discord.ui.button(label="🏆 Задать другу макс.", style=discord.ButtonStyle.secondary, row=2)
+    async def set_friend_max_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        s32 = self._get_selected()[0]
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute("UPDATE players SET max_diff = ? WHERE steam32 = ?", (self.view_diff, s32))
+            await db.commit()
+        await propagate_shared_match_difficulties()
+        self.friends = await get_user_friends_records(interaction.user.id)
+        self._rebuild_selects()
+        embed, file = await self.render_payload()
+        await interaction.edit_original_response(embed=embed, attachments=[file], view=view)
 
 
-# --- ИНТЕРФЕЙС: ВИЗУАЛЬНОЕ СРАВНЕНИЕ С ДРУГОМ ---
+# ==============================================================================
+# ИНТЕРФЕЙС: ВИЗУАЛЬНОЕ СРАВНЕНИЕ С ДРУГОМ (С ВЫБОРОМ СЛОЖНОСТИ)
+# ==============================================================================
 class CompareFriendSelect(discord.ui.Select):
-    def __init__(self, friends: list, selected_id: int):
+    def __init__(self, friends: list, selected_s32: int, view_diff: int):
         options = []
-        for f_id, name, steam32, max_diff, wins, matches, deaths, courier_json in friends[:25]:
+        for s32, name, max_diff, wins, matches, deaths, prog_json in friends[:25]:
             diff_name = DIFFICULTIES.get(max_diff, "Клоун")
-            done = len(json.loads(courier_json)) if courier_json else 0
+            done = len(get_heroes_for_diff(prog_json, view_diff))
             options.append(
                 discord.SelectOption(
                     label=f"Сравнить с: {name}"[:100],
-                    value=str(f_id),
-                    description=f"Сложность: {diff_name} • Курьер: {done}/{len(COURIER_HEROES)}",
-                    default=(f_id == selected_id),
+                    value=str(s32),
+                    description=f"Макс: {diff_name} • Герои на выбр. сл.: {done}/{len(COURIER_HEROES)}",
+                    default=(s32 == selected_s32),
                 )
             )
         super().__init__(placeholder="Выбери друга для сравнения...", options=options, row=0)
@@ -1652,67 +2177,106 @@ class CompareFriendSelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         await interaction.response.defer()
         view: CompareView = self.view
-        view.selected_id = int(self.values[0])
-        for opt in self.options:
-            opt.default = (int(opt.value) == view.selected_id)
+        view.selected_s32 = int(self.values[0])
+        view._rebuild_selects()
+        embed, file = await view.render_payload()
+        await interaction.edit_original_response(embed=embed, attachments=[file], view=view)
+
+
+class CompareDifficultySelect(discord.ui.Select):
+    def __init__(self, view_diff: int):
+        options = [
+            discord.SelectOption(
+                label=f"Сравнить героев на: {lvl}. {name}",
+                value=str(lvl),
+                default=(lvl == view_diff),
+            )
+            for lvl, name in DIFFICULTIES.items()
+        ]
+        super().__init__(placeholder="Сложность для сравнения героев...", options=options, row=1)
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        view: CompareView = self.view
+        view.view_diff = int(self.values[0])
+        view._rebuild_selects()
         embed, file = await view.render_payload()
         await interaction.edit_original_response(embed=embed, attachments=[file], view=view)
 
 
 class CompareView(discord.ui.View):
-    def __init__(self, me_row: tuple, friends: list, selected_id: int, avatar_url: str):
+    def __init__(self, me_tuple: tuple, friends: list, selected_s32: int, view_diff: int = 3):
         super().__init__(timeout=300)
-        self.me_row = me_row
+        self.me_tuple = me_tuple
         self.friends = friends
-        self.selected_id = selected_id
-        self.avatar_url = avatar_url
-        self.add_item(CompareFriendSelect(friends, selected_id))
+        self.selected_s32 = selected_s32
+        self.view_diff = max(1, min(5, int(view_diff or 3)))
+        self.fr_select: CompareFriendSelect | None = None
+        self.diff_select: CompareDifficultySelect | None = None
+        self._rebuild_selects()
+
+    def _rebuild_selects(self):
+        if self.fr_select is not None:
+            self.remove_item(self.fr_select)
+        if self.diff_select is not None:
+            self.remove_item(self.diff_select)
+        self.fr_select = CompareFriendSelect(self.friends, self.selected_s32, self.view_diff)
+        self.diff_select = CompareDifficultySelect(self.view_diff)
+        self.add_item(self.fr_select)
+        self.add_item(self.diff_select)
 
     def _get_friend(self):
         for f in self.friends:
-            if f[0] == self.selected_id:
+            if f[0] == self.selected_s32:
                 return f
         return self.friends[0]
 
     async def render_payload(self) -> tuple[discord.Embed, discord.File]:
-        _, my_name, _, my_diff, my_wins, my_matches, my_deaths, my_heroes_json = self.me_row
-        _, fr_name, _, fr_diff, fr_wins, fr_matches, fr_deaths, fr_heroes_json = self._get_friend()
+        _, my_name, my_diff, my_wins, my_matches, my_deaths, my_prog_json = self.me_tuple
+        _, fr_name, fr_diff, fr_wins, fr_matches, fr_deaths, fr_prog_json = self._get_friend()
 
-        my_heroes = json.loads(my_heroes_json) if my_heroes_json else []
-        fr_heroes = json.loads(fr_heroes_json) if fr_heroes_json else []
+        my_heroes = get_heroes_for_diff(my_prog_json, self.view_diff)
+        fr_heroes = get_heroes_for_diff(fr_prog_json, self.view_diff)
 
         png_bytes = await render_compare_card(
             my_name, my_diff, my_wins, my_matches, my_deaths, my_heroes,
             fr_name, fr_diff, fr_wins, fr_matches, fr_deaths, fr_heroes,
+            view_diff=self.view_diff,
         )
-        file = discord.File(io.BytesIO(png_bytes), filename="compare.png")
+        file = discord.File(io.BytesIO(png_bytes), filename=f"compare_d{self.view_diff}.png")
+        diff_name = DIFFICULTIES.get(self.view_diff, "Арлекин")
         embed = discord.Embed(
-            title=f"⚔️ {my_name} vs {fr_name}",
+            title=f"⚔️ {my_name} vs {fr_name} • {diff_name}",
             color=discord.Color.orange(),
         )
-        embed.set_image(url="attachment://compare.png")
+        embed.set_image(url=f"attachment://compare_d{self.view_diff}.png")
         return embed, file
 
 
-# --- ИНТЕРФЕЙС: УДАЛЕНИЕ ДРУГА ---
+# ==============================================================================
+# ИНТЕРФЕЙС: УДАЛЕНИЕ ДРУГА (ТОЛЬКО ИЗ ЛИЧНОГО СПИСКА)
+# ==============================================================================
 class RemoveFriendSelect(discord.ui.Select):
     def __init__(self, removable: list):
         options = [
             discord.SelectOption(
-                label=f"{name} (ID: {steam32})"[:100],
-                value=str(d_id),
-                description="Удалить из таблицы друзей",
+                label=f"{name} (ID: {s32})"[:100],
+                value=str(s32),
+                description="Удалить из твоего списка друзей",
             )
-            for d_id, name, steam32 in removable[:25]
+            for s32, name, *_ in removable[:25]
         ]
-        super().__init__(placeholder="Выбери друга для удаления...", options=options)
+        super().__init__(placeholder="Выбери друга для удаления из твоего списка...", options=options)
 
     async def callback(self, interaction: discord.Interaction):
-        target_id = int(self.values[0])
+        target_s32 = int(self.values[0])
         async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("DELETE FROM users WHERE discord_id = ?", (target_id,))
+            await db.execute(
+                "DELETE FROM user_friends WHERE owner_discord_id = ? AND friend_steam32 = ?",
+                (interaction.user.id, target_s32),
+            )
             await db.commit()
-        await interaction.response.edit_message(content="🗑️ Игрок удалён из списка друзей.", embed=None, view=None)
+        await interaction.response.edit_message(content="🗑️ Друг удалён из твоего личного списка.", embed=None, view=None)
 
 
 class RemoveFriendView(discord.ui.View):
@@ -1721,158 +2285,371 @@ class RemoveFriendView(discord.ui.View):
         self.add_item(RemoveFriendSelect(removable))
 
 
-# --- ИНТЕРФЕЙС: ТОП ДРУЗЕЙ ---
+# ==============================================================================
+# ИНТЕРФЕЙС: ТОП ДРУЗЕЙ / ТОП СЕРВЕРА С ПАГИНАЦИЕЙ (10 НА СТРАНИЦУ)
+# ==============================================================================
 class LeaderboardView(discord.ui.View):
-    def __init__(self, rows: list, avatar_url: str, sort_by: str = "diff"):
-        super().__init__(timeout=300)
-        self.rows = rows
-        self.avatar_url = avatar_url
-        self.sort_by = sort_by
-        self._sync_sort_buttons()
+    PAGE_SIZE = 10
 
-    def _sync_sort_buttons(self):
+    def __init__(
+        self,
+        owner_id: int,
+        my_player_key: int,
+        my_name: str,
+        guild_id: int | None,
+        avatar_url: str,
+        rows: list,
+        scope: str = "friends",
+        sort_by: str = "diff",
+        page: int = 0,
+    ):
+        super().__init__(timeout=300)
+        self.owner_id = owner_id
+        self.my_player_key = my_player_key
+        self.my_name = my_name
+        self.guild_id = guild_id
+        self.avatar_url = avatar_url
+        self.rows = rows
+        self.scope = scope
+        self.sort_by = sort_by
+        self.page = page
+        self._sync_buttons()
+
+    def _sorted_rows(self) -> list:
+        if self.sort_by == "diff":
+            return sorted(self.rows, key=lambda r: (r[2], r[3], r[4]), reverse=True)
+        elif self.sort_by == "winrate":
+            return sorted(
+                self.rows, key=lambda r: (r[3] / r[4] if r[4] > 0 else 0, r[3]), reverse=True
+            )
+        else:
+            return sorted(self.rows, key=lambda r: r[5], reverse=True)
+
+    def _total_pages(self) -> int:
+        return max(1, (len(self.rows) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
+
+    def _sync_buttons(self):
+        self.scope_friends_btn.style = discord.ButtonStyle.primary if self.scope == "friends" else discord.ButtonStyle.secondary
+        self.scope_server_btn.style = discord.ButtonStyle.primary if self.scope == "server" else discord.ButtonStyle.secondary
+        self.scope_server_btn.disabled = (self.guild_id is None)
+
         self.sort_diff.style = discord.ButtonStyle.primary if self.sort_by == "diff" else discord.ButtonStyle.secondary
         self.sort_wr.style = discord.ButtonStyle.primary if self.sort_by == "winrate" else discord.ButtonStyle.secondary
         self.sort_deaths.style = discord.ButtonStyle.primary if self.sort_by == "deaths" else discord.ButtonStyle.danger
 
+        total_p = self._total_pages()
+        self.page = max(0, min(self.page, total_p - 1))
+        self.prev_page_btn.disabled = (self.page <= 0)
+        self.next_page_btn.disabled = (self.page >= total_p - 1)
+
     async def _reload_rows(self):
-        async with aiosqlite.connect(DB_PATH) as db:
-            cur = await db.execute(
-                "SELECT discord_name, steam32, max_diff, wins, matches, deaths FROM users"
-            )
-            self.rows = await cur.fetchall()
+        if self.scope == "server" and self.guild_id:
+            self.rows = await get_guild_leaderboard_rows(self.guild_id)
+        else:
+            me_rec = await get_player_record(self.my_player_key)
+            me_tuple = (me_rec[0], self.my_name, me_rec[2], me_rec[3], me_rec[4], me_rec[5], me_rec[6])
+            fr_list = await get_user_friends_records(self.owner_id)
+            seen = {me_tuple[0]}
+            merged = [me_tuple]
+            for f in fr_list:
+                if f[0] not in seen:
+                    seen.add(f[0])
+                    merged.append(f)
+            self.rows = merged
 
     def build_embed(self) -> discord.Embed:
-        if self.sort_by == "diff":
-            title = "🏆 Топ друзей — Максимальная сложность"
-            sorted_rows = sorted(self.rows, key=lambda r: (r[2], r[3]), reverse=True)
-        elif self.sort_by == "winrate":
-            title = "📈 Топ друзей — Винрейт в режиме"
-            sorted_rows = sorted(
-                self.rows, key=lambda r: (r[3] / r[4] if r[4] > 0 else 0), reverse=True
-            )
-        else:
-            title = "💀 Антитоп друзей — Смерти в забегах"
-            sorted_rows = sorted(self.rows, key=lambda r: r[5], reverse=True)
+        sorted_all = self._sorted_rows()
+        total_p = self._total_pages()
+        self.page = max(0, min(self.page, total_p - 1))
+
+        start = self.page * self.PAGE_SIZE
+        chunk = sorted_all[start : start + self.PAGE_SIZE]
+
+        my_rank = None
+        for idx, r in enumerate(sorted_all, 1):
+            if r[0] == self.my_player_key:
+                my_rank = idx
+                break
+
+        scope_title = "Мои друзья" if self.scope == "friends" else "Топ сервера"
+        sort_title = {
+            "diff": "Максимальная сложность",
+            "winrate": "Винрейт в режиме",
+            "deaths": "Антитоп по смертям",
+        }[self.sort_by]
 
         lines = []
-        for idx, (name, steam32, max_diff, wins, matches, deaths) in enumerate(sorted_rows, 1):
+        for offset, (s32, name, max_diff, wins, matches, deaths, _) in enumerate(chunk):
+            rank = start + offset + 1
             wr = int((wins / matches) * 100) if matches > 0 else 0
             diff_name = DIFFICULTIES.get(max_diff, "Клоун")
-            medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(idx, f"**{idx}.**")
+            medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(rank, f"**{rank}.**")
+            me_mark = " *(ты)*" if s32 == self.my_player_key else ""
             lines.append(
-                f"{medal} **{name}** — `{diff_name}` • WR: **{wr}%** ({wins}/{matches}) • 💀 **{deaths}**"
+                f"{medal} **{name}**{me_mark} — `{diff_name}` • WR: **{wr}%** ({wins}/{matches}) • 💀 **{deaths}**"
             )
 
         embed = discord.Embed(
-            title=title,
-            description="\n".join(lines) if lines else "Пока никого нет. Привяжи Steam — друзья, игравшие в режим, подтянутся автоматически!",
-            color=discord.Color.gold(),
+            title=f"🏆 {scope_title} — {sort_title}",
+            description="\n".join(lines) if lines else "Пока никого нет. Привяжи Steam — твои друзья из Steam подтянутся автоматически!",
+            color=discord.Color.gold() if self.scope == "friends" else discord.Color.blurple(),
         )
         embed.set_thumbnail(url=self.avatar_url)
-        embed.set_footer(text="Друзья из Steam, игравшие в режим • Сложность синхронизируется по совместным победам")
+        rank_note = f" • Твоё место: #{my_rank}/{len(sorted_all)}" if my_rank else ""
+        embed.set_footer(text=f"Страница {self.page + 1}/{total_p}{rank_note}")
         return embed
 
-    @discord.ui.button(label="🏆 По сложности", style=discord.ButtonStyle.primary, row=0)
+    @discord.ui.button(label="👥 Мои друзья", style=discord.ButtonStyle.primary, row=0)
+    async def scope_friends_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.scope = "friends"
+        self.page = 0
+        await self._reload_rows()
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="🌐 Топ сервера", style=discord.ButtonStyle.secondary, row=0)
+    async def scope_server_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.scope = "server"
+        self.page = 0
+        await self._reload_rows()
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="🏆 Сложность", style=discord.ButtonStyle.primary, row=0)
     async def sort_diff(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._reload_rows()
         self.sort_by = "diff"
-        self._sync_sort_buttons()
+        await self._reload_rows()
+        self._sync_buttons()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    @discord.ui.button(label="📈 По винрейту", style=discord.ButtonStyle.secondary, row=0)
+    @discord.ui.button(label="📈 Винрейт", style=discord.ButtonStyle.secondary, row=0)
     async def sort_wr(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._reload_rows()
         self.sort_by = "winrate"
-        self._sync_sort_buttons()
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
-
-    @discord.ui.button(label="💀 По смертям", style=discord.ButtonStyle.danger, row=0)
-    async def sort_deaths(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._reload_rows()
-        self.sort_by = "deaths"
-        self._sync_sort_buttons()
+        self._sync_buttons()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
 
-    @discord.ui.button(label="➕ Добавить друга", style=discord.ButtonStyle.success, row=1)
+    @discord.ui.button(label="💀 Смерти", style=discord.ButtonStyle.danger, row=0)
+    async def sort_deaths(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.sort_by = "deaths"
+        await self._reload_rows()
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="◀️", style=discord.ButtonStyle.secondary, row=1)
+    async def prev_page_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.page = max(0, self.page - 1)
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="▶️", style=discord.ButtonStyle.secondary, row=1)
+    async def next_page_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.page = min(self._total_pages() - 1, self.page + 1)
+        self._sync_buttons()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="➕ Друг", style=discord.ButtonStyle.success, row=1)
     async def add_friend_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(AddFriendModal())
 
-    @discord.ui.button(label="🔄 Обновить из друзей Steam", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="🔄 Из Steam", style=discord.ButtonStyle.secondary, row=1)
     async def refresh_friends_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
-        async with aiosqlite.connect(DB_PATH) as db:
-            cur = await db.execute("SELECT steam64, steam32, courier_heroes FROM users WHERE discord_id = ?", (interaction.user.id,))
-            row = await cur.fetchone()
-        if not row or not row[0]:
+        my_key, _, _, _, is_linked = await ensure_discord_account(interaction.user, interaction.guild_id)
+        if not is_linked:
             await interaction.followup.send("Сначала привяжи свой Steam через **«🔗 Привязать Steam»**!", ephemeral=True)
             return
 
-        # Сначала подробно обновим и твои матчи, чтобы все совместные match_id были в базе
-        my_sync = await fetch_opendota_profile_and_matches(row[1], fetch_profile=False, limit=100)
         async with aiosqlite.connect(DB_PATH) as db:
-            merged_h = _merge_heroes_json(row[2], my_sync["won_hero_names"])
-            await db.execute(
-                """
-                UPDATE users SET
-                    wins = MAX(wins, ?),
-                    matches = MAX(matches, ?),
-                    deaths = MAX(deaths, ?),
-                    last_match_id = MAX(last_match_id, ?),
-                    courier_heroes = ?
-                WHERE discord_id = ?
-                """,
-                (my_sync["wins"], my_sync["found_matches"], my_sync["deaths"], my_sync["latest_match_id"], merged_h, interaction.user.id),
-            )
-            await _save_event_matches_to_db(db, my_sync["event_matches"], mark_announced=True)
+            cur = await db.execute("SELECT steam64 FROM players WHERE steam32 = ?", (my_key,))
+            row = await cur.fetchone()
+            steam64 = int(row[0] or steam32_to_64(my_key)) if row else steam32_to_64(my_key)
+            my_sync = await fetch_opendota_profile_and_matches(my_key, fetch_profile=False, limit=100)
+            await upsert_steam_player(db, my_key, steam64, my_sync, fallback_name=interaction.user.display_name)
+            await _save_event_matches_to_db(db, my_sync["event_matches"])
             await db.commit()
 
-        added, err = await sync_steam_friends_who_played(row[0])
+        added, err = await sync_steam_friends_for_owner(interaction.user.id, steam64)
         if err:
             await interaction.followup.send(f"⚠️ {err}", ephemeral=True)
             return
 
         synced_d = await propagate_shared_match_difficulties()
         msg = (
-            f"✅ Обновлено друзей из Steam, игравших в режим: {', '.join(added)}!\n"
+            f"✅ Обновлено твоих друзей из Steam, игравших в режим: {', '.join(added)}!\n"
             f"Синхронизировано сложностей по совместным победам: **{synced_d}**."
             if added
             else "ℹ️ Среди открытых друзей в Steam пока не найдено публичных матчей этого режима."
         )
         await interaction.followup.send(msg, ephemeral=True)
 
-    @discord.ui.button(label="🗑️ Удалить друга", style=discord.ButtonStyle.secondary, row=1)
+    @discord.ui.button(label="🗑️ Удалить", style=discord.ButtonStyle.secondary, row=1)
     async def remove_friend_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        async with aiosqlite.connect(DB_PATH) as db:
-            cur = await db.execute(
-                "SELECT discord_id, discord_name, steam32 FROM users WHERE discord_id != ?",
-                (interaction.user.id,),
-            )
-            removable = await cur.fetchall()
+        removable = await get_user_friends_records(interaction.user.id)
         if not removable:
-            await interaction.response.send_message("В списке пока нет других игроков для удаления.", ephemeral=True)
+            await interaction.response.send_message("В твоём списке пока нет друзей для удаления.", ephemeral=True)
             return
         await interaction.response.send_message(view=RemoveFriendView(removable), ephemeral=True)
 
 
-# --- ГЛАВНЫЙ ПУЛЬТ (ЗАКРЕПЛЯЕТСЯ В КАНАЛЕ) ---
+# ==============================================================================
+# АДМИН-ПАНЕЛЬ НАСТРОЕК СЕРВЕРА (/settings — ТОЛЬКО ДЛЯ АДМИНИСТРАЦИИ)
+# ==============================================================================
+class PublicScopeSelect(discord.ui.Select):
+    def __init__(self, current_scope: str):
+        options = [
+            discord.SelectOption(
+                label=label[:100],
+                value=val,
+                default=(val == current_scope),
+            )
+            for val, label in PUBLIC_SCOPE_LABELS.items()
+        ]
+        super().__init__(placeholder="Кого публиковать в общем чате сервера...", options=options, row=0)
+
+    async def callback(self, interaction: discord.Interaction):
+        view: GuildSettingsView = self.view
+        view.public_scope = self.values[0]
+        await view.save_and_refresh(interaction)
+
+
+class PublicFilterSelect(discord.ui.Select):
+    def __init__(self, current_filter: str):
+        options = [
+            discord.SelectOption(
+                label=label[:100],
+                value=val,
+                default=(val == current_filter),
+            )
+            for val, label in PUBLIC_FILTER_LABELS.items()
+        ]
+        super().__init__(placeholder="Антиспам-фильтр матчей для общего чата...", options=options, row=1)
+
+    async def callback(self, interaction: discord.Interaction):
+        view: GuildSettingsView = self.view
+        view.public_filter = self.values[0]
+        await view.save_and_refresh(interaction)
+
+
+class GuildSettingsView(discord.ui.View):
+    def __init__(
+        self,
+        guild_id: int,
+        report_channel_id: int,
+        public_scope: str,
+        public_filter: str,
+        group_party: int,
+        admin_discord_id: int,
+    ):
+        super().__init__(timeout=300)
+        self.guild_id = guild_id
+        self.report_channel_id = report_channel_id
+        self.public_scope = public_scope
+        self.public_filter = public_filter
+        self.group_party = int(group_party)
+        self.admin_discord_id = admin_discord_id
+        self.scope_select = PublicScopeSelect(public_scope)
+        self.filter_select = PublicFilterSelect(public_filter)
+        self.add_item(self.scope_select)
+        self.add_item(self.filter_select)
+        self._sync_ui()
+
+    def _sync_ui(self):
+        for opt in self.scope_select.options:
+            opt.default = (opt.value == self.public_scope)
+        for opt in self.filter_select.options:
+            opt.default = (opt.value == self.public_filter)
+        self.party_btn.label = "🧩 Склейка пати-матчей: ВКЛ" if self.group_party else "🧩 Склейка пати-матчей: ВЫКЛ"
+        self.party_btn.style = discord.ButtonStyle.success if self.group_party else discord.ButtonStyle.secondary
+
+    def build_embed(self) -> discord.Embed:
+        ch_mention = f"<#{self.report_channel_id}>" if self.report_channel_id else "не назначен"
+        admin_mention = f"<@{self.admin_discord_id}>" if self.admin_discord_id else "не задан"
+        embed = discord.Embed(
+            title="⚙️ Настройки автоотчётов сервера (Админ-панель)",
+            description=(
+                "Настройки применяются **только к общему каналу этого сервера**. "
+                "Личные списки друзей и ЛС-уведомления каждого участника работают изолированно."
+            ),
+            color=discord.Color.blurple(),
+        )
+        embed.add_field(name="📍 Канал автоотчётов", value=ch_mention, inline=True)
+        embed.add_field(name="👑 Админ-источник друзей", value=admin_mention, inline=True)
+        embed.add_field(
+            name="👥 Кого показывать в общем чате",
+            value=f"`{PUBLIC_SCOPE_LABELS.get(self.public_scope, self.public_scope)}`",
+            inline=False,
+        )
+        embed.add_field(
+            name="🛡️ Антиспам-фильтр",
+            value=f"`{PUBLIC_FILTER_LABELS.get(self.public_filter, self.public_filter)}`",
+            inline=False,
+        )
+        embed.add_field(
+            name="🧩 Склейка совместных забегов",
+            value="Включена (один общий пост на команду)" if self.group_party else "Выключена (отдельный пост на каждого)",
+            inline=False,
+        )
+        return embed
+
+    async def save_and_refresh(self, interaction: discord.Interaction):
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                """
+                INSERT INTO guild_settings (guild_id, report_channel_id, public_scope, public_filter, group_party, admin_discord_id)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id) DO UPDATE SET
+                    report_channel_id = excluded.report_channel_id,
+                    public_scope = excluded.public_scope,
+                    public_filter = excluded.public_filter,
+                    group_party = excluded.group_party,
+                    admin_discord_id = excluded.admin_discord_id
+                """,
+                (self.guild_id, self.report_channel_id, self.public_scope, self.public_filter, self.group_party, self.admin_discord_id),
+            )
+            await db.commit()
+        self._sync_ui()
+        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
+    @discord.ui.button(label="🧩 Склейка пати-матчей: ВКЛ", style=discord.ButtonStyle.success, row=2)
+    async def party_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.group_party = 0 if self.group_party else 1
+        await self.save_and_refresh(interaction)
+
+    @discord.ui.button(label="📍 Назначить этот канал для отчётов", style=discord.ButtonStyle.primary, row=2)
+    async def set_channel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.report_channel_id = interaction.channel_id
+        self.admin_discord_id = interaction.user.id
+        await self.save_and_refresh(interaction)
+
+
+# ==============================================================================
+# ГЛАВНЫЙ ПУЛЬТ (ЗАКРЕПЛЯЕТСЯ В КАНАЛЕ)
+# ==============================================================================
 class MainHubView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
     @discord.ui.button(label="Топ друзей", emoji="🏆", style=discord.ButtonStyle.primary, custom_id="hub_top", row=0)
     async def btn_top(self, interaction: discord.Interaction, button: discord.ui.Button):
-        async with aiosqlite.connect(DB_PATH) as db:
-            cur = await db.execute(
-                "SELECT discord_name, steam32, max_diff, wins, matches, deaths FROM users"
-            )
-            rows = await cur.fetchall()
-        view = LeaderboardView(rows, interaction.user.display_avatar.url)
+        my_key, my_name, _, _, _ = await ensure_discord_account(interaction.user, interaction.guild_id)
+        view = LeaderboardView(
+            owner_id=interaction.user.id,
+            my_player_key=my_key,
+            my_name=my_name,
+            guild_id=interaction.guild_id,
+            avatar_url=interaction.user.display_avatar.url,
+            rows=[],
+            scope="friends",
+        )
+        await view._reload_rows()
+        view._sync_buttons()
         await interaction.response.send_message(embed=view.build_embed(), view=view, ephemeral=True)
 
     @discord.ui.button(label="Мета и билды", emoji="📊", style=discord.ButtonStyle.secondary, custom_id="hub_builds", row=0)
     async def btn_builds(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
+        await ensure_discord_account(interaction.user, interaction.guild_id)
         view = BuildsView()
         embed, file = await view.render_payload()
         await interaction.followup.send(embed=embed, file=file, view=view, ephemeral=True)
@@ -1880,7 +2657,7 @@ class MainHubView(discord.ui.View):
     @discord.ui.button(label="Крафт реликвий", emoji="⚒️", style=discord.ButtonStyle.secondary, custom_id="hub_craft", row=0)
     async def btn_craft(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
-        # Сразу открываем общую визуальную таблицу всех 21 реликвий!
+        await ensure_discord_account(interaction.user, interaction.guild_id)
         view = CraftView(selected_key=None, show_all=True)
         embed, file = await view.render_payload()
         await interaction.followup.send(embed=embed, file=file, view=view, ephemeral=True)
@@ -1888,43 +2665,32 @@ class MainHubView(discord.ui.View):
     @discord.ui.button(label="Мой прогресс", emoji="🎫", style=discord.ButtonStyle.success, custom_id="hub_progress", row=1)
     async def btn_progress(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
-        async with aiosqlite.connect(DB_PATH) as db:
-            cur = await db.execute(
-                "SELECT courier_heroes, max_diff, wins, matches, deaths, steam32 FROM users WHERE discord_id = ?",
-                (interaction.user.id,),
-            )
-            row = await cur.fetchone()
-            if not row:
-                await db.execute(
-                    """
-                    INSERT INTO users (discord_id, discord_name, steam64, steam32, max_diff, wins, matches, deaths, courier_heroes, is_manual)
-                    VALUES (?, ?, 0, 0, 1, 0, 0, 0, '[]', 1)
-                    """,
-                    (interaction.user.id, interaction.user.display_name),
-                )
-                await db.commit()
-                completed, max_diff, wins, matches, deaths, steam32 = [], 1, 0, 0, 0, 0
-            else:
-                completed = json.loads(row[0]) if row[0] else []
-                max_diff, wins, matches, deaths, steam32 = row[1], row[2], row[3], row[4], row[5] or 0
+        player_key, _, dm_opt, hide_opt, _ = await ensure_discord_account(interaction.user, interaction.guild_id)
+        _, _, max_diff, wins, matches, deaths, prog_json = await get_player_record(player_key)
 
-        view = ProgressView(interaction.user, completed, max_diff, wins, matches, deaths, steam32=steam32)
+        view = ProgressView(
+            interaction.user,
+            player_key=player_key,
+            progress_json=prog_json,
+            max_diff=max_diff,
+            wins=wins,
+            matches=matches,
+            deaths=deaths,
+            dm_notify=dm_opt,
+            hide_public=hide_opt,
+        )
         embed, file = await view.render_payload()
         await interaction.followup.send(embed=embed, file=file, view=view, ephemeral=True)
 
     @discord.ui.button(label="Прогресс друзей", emoji="👥", style=discord.ButtonStyle.secondary, custom_id="hub_friends_progress", row=1)
     async def btn_friends_progress(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
-        async with aiosqlite.connect(DB_PATH) as db:
-            cur = await db.execute(
-                "SELECT discord_id, discord_name, steam32, max_diff, wins, matches, deaths, courier_heroes FROM users WHERE discord_id != ?",
-                (interaction.user.id,),
-            )
-            friends = await cur.fetchall()
+        await ensure_discord_account(interaction.user, interaction.guild_id)
+        friends = await get_user_friends_records(interaction.user.id)
 
         if not friends:
             await interaction.followup.send(
-                "Пока в списке нет друзей. Привяжи Steam (друзья, игравшие в режим, подтянутся автоматически) или нажми **«➕ Добавить друга»**!",
+                "В твоём личном списке пока нет друзей. Привяжи Steam (твои друзья, игравшие в режим, подтянутся автоматически) или нажми **«➕ Добавить друга»**!",
                 ephemeral=True,
             )
             return
@@ -1936,37 +2702,19 @@ class MainHubView(discord.ui.View):
     @discord.ui.button(label="Сравнить с другом", emoji="⚔️", style=discord.ButtonStyle.secondary, custom_id="hub_compare", row=1)
     async def btn_compare(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
-        async with aiosqlite.connect(DB_PATH) as db:
-            cur_me = await db.execute(
-                "SELECT discord_id, discord_name, steam32, max_diff, wins, matches, deaths, courier_heroes FROM users WHERE discord_id = ?",
-                (interaction.user.id,),
-            )
-            me = await cur_me.fetchone()
-            if not me:
-                await db.execute(
-                    """
-                    INSERT INTO users (discord_id, discord_name, steam64, steam32, max_diff, wins, matches, deaths, courier_heroes, is_manual)
-                    VALUES (?, ?, 0, 0, 1, 0, 0, 0, '[]', 1)
-                    """,
-                    (interaction.user.id, interaction.user.display_name),
-                )
-                await db.commit()
-                me = (interaction.user.id, interaction.user.display_name, 0, 1, 0, 0, 0, "[]")
-
-            cur_fr = await db.execute(
-                "SELECT discord_id, discord_name, steam32, max_diff, wins, matches, deaths, courier_heroes FROM users WHERE discord_id != ?",
-                (interaction.user.id,),
-            )
-            friends = await cur_fr.fetchall()
+        my_key, my_name, _, _, _ = await ensure_discord_account(interaction.user, interaction.guild_id)
+        me_rec = await get_player_record(my_key)
+        me_tuple = (me_rec[0], my_name, me_rec[2], me_rec[3], me_rec[4], me_rec[5], me_rec[6])
+        friends = await get_user_friends_records(interaction.user.id)
 
         if not friends:
             await interaction.followup.send(
-                "Пока не с кем сравнивать — привяжи Steam или нажми **«➕ Добавить друга»**.",
+                "Пока не с кем сравнивать — привяжи Steam или добавь друга через **«➕ Добавить друга»**.",
                 ephemeral=True,
             )
             return
 
-        view = CompareView(me, friends, friends[0][0], interaction.user.display_avatar.url)
+        view = CompareView(me_tuple, friends, friends[0][0], view_diff=me_rec[2])
         embed, file = await view.render_payload()
         await interaction.followup.send(embed=embed, file=file, view=view, ephemeral=True)
 
@@ -1980,7 +2728,7 @@ class MainHubView(discord.ui.View):
 
 
 # ==============================================================================
-# КЛАСС БОТА, ФОНОВЫЕ ОТЧЁТЫ МАТЧЕЙ (С ВИЗУАЛЬНОЙ КАРТОЧКОЙ И РЕДКИМ УРОНОМ)
+# КЛАСС БОТА, УМНАЯ ОЧЕРЕДЬ OPENDOTA И АДРЕСНАЯ ДОСТАВКА (ЧАТ СЕРВЕРА + ЛС)
 # ==============================================================================
 class BalaganBot(discord.Client):
     def __init__(self):
@@ -1991,237 +2739,353 @@ class BalaganBot(discord.Client):
     async def setup_hook(self):
         await ensure_cyrillic_fonts()
         await ensure_constants()
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS users (
-                    discord_id INTEGER PRIMARY KEY,
-                    discord_name TEXT,
-                    steam64 INTEGER,
-                    steam32 INTEGER,
-                    max_diff INTEGER DEFAULT 1,
-                    wins INTEGER DEFAULT 0,
-                    matches INTEGER DEFAULT 0,
-                    deaths INTEGER DEFAULT 0,
-                    last_match_id INTEGER DEFAULT 0,
-                    courier_heroes TEXT DEFAULT '[]',
-                    is_manual INTEGER DEFAULT 0
-                )
-                """
-            )
-            try:
-                await db.execute("ALTER TABLE users ADD COLUMN is_manual INTEGER DEFAULT 0")
-            except Exception:
-                pass
-
-            await db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS config (
-                    guild_id INTEGER PRIMARY KEY,
-                    report_channel_id INTEGER
-                )
-                """
-            )
-            await db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS event_matches (
-                    match_id INTEGER,
-                    steam32 INTEGER,
-                    hero_id INTEGER,
-                    won INTEGER,
-                    kills INTEGER,
-                    deaths INTEGER,
-                    assists INTEGER,
-                    duration INTEGER,
-                    start_time INTEGER,
-                    PRIMARY KEY (match_id, steam32)
-                )
-                """
-            )
-            await db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS event_match_players (
-                    match_id INTEGER,
-                    account_id INTEGER,
-                    hero_id INTEGER,
-                    won INTEGER,
-                    kills INTEGER,
-                    deaths INTEGER,
-                    assists INTEGER,
-                    last_hits INTEGER,
-                    hero_damage INTEGER,
-                    hero_healing INTEGER,
-                    gpm INTEGER,
-                    xpm INTEGER,
-                    net_worth INTEGER,
-                    level INTEGER,
-                    duration INTEGER,
-                    items_json TEXT,
-                    neutral_item INTEGER,
-                    PRIMARY KEY (match_id, account_id, hero_id)
-                )
-                """
-            )
-            await db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS announced_matches (
-                    match_id INTEGER,
-                    steam32 INTEGER,
-                    PRIMARY KEY (match_id, steam32)
-                )
-                """
-            )
-            await db.commit()
-
+        await init_and_migrate_db(DB_PATH)
         self.add_view(MainHubView())
         await self.tree.sync()
         self.poll_dota_matches.start()
 
     @tasks.loop(minutes=3)
     async def poll_dota_matches(self):
-        """
-        Проверяет ВСЕ новые матчи режима (как твои, так и друзей), не пропускает их даже если
-        следом был сыгран обычный матч Dota 2, отправляет внутриигровую карточку отчёта с
-        выделением редкого/аномального урона и периодически обновляет друзей из Steam и онлайн-мету.
-        """
         self._tick_counter += 1
         await ensure_constants()
+        now_ts = int(time.time())
 
-        async with aiosqlite.connect(DB_PATH) as db:
-            cur = await db.execute(
-                "SELECT discord_id, discord_name, steam64, steam32, max_diff, last_match_id, courier_heroes FROM users WHERE steam32 > 0"
-            )
-            users = await cur.fetchall()
-            cur_ch = await db.execute("SELECT report_channel_id FROM config")
-            ch_rows = await cur_ch.fetchall()
+        # Фоновая досинхронизация друзей Steam раз в 2 часа (40 тиков × 3 мин) в щадящем режиме
+        if self._tick_counter % 40 == 0:
+            async with aiosqlite.connect(DB_PATH) as db:
+                cur_acc = await db.execute(
+                    """
+                    SELECT da.discord_id, p.steam64
+                    FROM discord_accounts da
+                    JOIN players p ON p.steam32 = da.steam32
+                    WHERE da.steam32 > 0 AND p.steam64 > ?
+                    """,
+                    (STEAM_OFFSET,),
+                )
+                linked_accs = await cur_acc.fetchall()
+            for d_id, s64 in linked_accs:
+                await sync_steam_friends_for_owner(int(d_id), int(s64), is_background=True)
+                await asyncio.sleep(1.0)
 
-        if not users:
-            return
-
-        # Раз в 15 минут (или при первом тике) обновляем список друзей Steam и сложности по общим матчам
-        if self._tick_counter == 1 or self._tick_counter % 5 == 0:
-            for discord_id, _, steam64, _, _, _, _ in users:
-                if discord_id > 0 and steam64 and steam64 > STEAM_OFFSET:
-                    await sync_steam_friends_who_played(steam64)
-            await propagate_shared_match_difficulties()
-
-        # Раз в 6 часов (120 тиков по 3 мин) фоново обновляем онлайн-мету
         if self._tick_counter % 120 == 0:
             await refresh_all_online_meta(db_path=DB_PATH)
             clear_card_cache()
 
-        channels = [self.get_channel(r[0]) for r in ch_rows if self.get_channel(r[0])]
-        if not channels:
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur_p = await db.execute(
+                """
+                SELECT steam32, persona_name, max_diff, last_match_id, last_active_ts, last_polled_ts, progress_by_diff
+                FROM players
+                WHERE steam32 > 0
+                ORDER BY last_active_ts DESC, last_polled_ts ASC
+                """
+            )
+            all_players = await cur_p.fetchall()
+
+        if not all_players:
             return
+
+        to_poll = []
+        for row in all_players:
+            s32, pname, m_diff, last_mid, last_act, last_polled, prog_json = row
+            is_active = (last_act == 0) or (now_ts - int(last_act) < 24 * 3600)
+            if is_active or (now_ts - int(last_polled or 0) >= 1800):
+                to_poll.append(row)
+
+        if not to_poll:
+            return
+
+        batch_cap = 18 if not OPENDOTA_API_KEY else 60
+        poll_batch = to_poll[:batch_cap]
+
+        new_by_match: dict[int, list[tuple[int, dict]]] = {}
 
         timeout = aiohttp.ClientTimeout(total=12)
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            for discord_id, name, _, steam32, max_diff, last_match_id, old_heroes_json in users:
-                info = await fetch_opendota_profile_and_matches(steam32, session=session, fetch_profile=False, limit=15)
+            for s32, pname, m_diff, last_mid, last_act, _, prog_json in poll_batch:
+                s32 = int(s32)
+                last_mid = int(last_mid or 0)
+                info = await fetch_opendota_profile_and_matches(s32, session=session, fetch_profile=False, limit=15, lightweight=True)
+                if info.get("rate_limited"):
+                    break
+
                 ev_matches = info["event_matches"]
-                if not ev_matches:
-                    continue
+                act_ts = max(int(last_act or 0), int(info.get("latest_start_time") or 0))
 
-                # Если это первый проход (last_match_id == 0) — просто фиксируем историю без спама
-                if last_match_id == 0:
-                    max_mid = ev_matches[0]["match_id"]
-                    async with aiosqlite.connect(DB_PATH) as db:
-                        await _save_event_matches_to_db(db, ev_matches, mark_announced=True)
-                        await db.execute(
-                            "UPDATE users SET last_match_id = ? WHERE discord_id = ?",
-                            (max_mid, discord_id),
-                        )
-                        await db.commit()
-                    continue
-
-                # Находим ВСЕ новые неразосланные матчи режима (даже если после них был обычный матч!)
                 async with aiosqlite.connect(DB_PATH) as db:
-                    cur_ann = await db.execute(
-                        "SELECT match_id FROM announced_matches WHERE steam32 = ?", (steam32,)
+                    await db.execute(
+                        "UPDATE players SET last_polled_ts = ?, last_active_ts = MAX(last_active_ts, ?) WHERE steam32 = ?",
+                        (now_ts, act_ts, s32),
                     )
-                    announced_set = {int(r[0]) for r in await cur_ann.fetchall()}
+                    if not ev_matches:
+                        await db.commit()
+                        continue
 
-                new_matches = [
-                    m for m in sorted(ev_matches, key=lambda x: x["match_id"])
-                    if m["match_id"] > last_match_id and m["match_id"] not in announced_set
-                ]
-
-                if not new_matches:
-                    continue
-
-                newest_mid = max(m["match_id"] for m in new_matches)
-                for m in new_matches:
-                    mid = m["match_id"]
-                    won = bool(m["won"])
-                    deaths = m["deaths"]
-                    hid = m["hero_id"]
-                    hinfo = get_hero_info_by_id(hid)
-
-                    # Тянем полную статистику матча (урон, крипы, GPM/XPM, предметы)
-                    players_map = await fetch_and_store_full_match_details(mid, session=session)
-                    p_stats = players_map.get(steam32) or m
-
-                    async with aiosqlite.connect(DB_PATH) as db:
-                        await _save_event_matches_to_db(db, [m], mark_announced=True)
-                        won_set = {hinfo["name"]} if (won and hinfo["name"] in COURIER_HEROES) else set()
-                        merged_h = _merge_heroes_json(old_heroes_json, won_set)
-                        old_heroes_json = merged_h
+                    if last_mid == 0:
+                        max_mid = ev_matches[0]["match_id"]
+                        await _save_event_matches_to_db(db, ev_matches)
                         await db.execute(
-                            """
-                            UPDATE users SET
-                                last_match_id = MAX(last_match_id, ?),
-                                matches = matches + 1,
-                                wins = wins + ?,
-                                deaths = deaths + ?,
-                                courier_heroes = ?
-                            WHERE discord_id = ?
-                            """,
-                            (newest_mid, 1 if won else 0, deaths, merged_h, discord_id),
+                            "UPDATE players SET last_match_id = ? WHERE steam32 = ?",
+                            (max_mid, s32),
                         )
                         await db.commit()
+                        continue
 
-                    await propagate_shared_match_difficulties()
+                    fresh = [m for m in sorted(ev_matches, key=lambda x: x["match_id"]) if m["match_id"] > last_mid]
+                    if not fresh:
+                        await db.commit()
+                        continue
 
-                    # Актуальная сложность игрока после синхронизации
-                    async with aiosqlite.connect(DB_PATH) as db:
-                        cur_d = await db.execute("SELECT max_diff FROM users WHERE discord_id = ?", (discord_id,))
-                        d_row = await cur_d.fetchone()
-                        eff_diff = int(d_row[0]) if d_row else int(max_diff or 1)
+                    newest_mid = max(m["match_id"] for m in fresh)
+                    curr_prog = prog_json
+                    wins_add = 0
+                    deaths_add = 0
+                    for m in fresh:
+                        won = bool(m["won"])
+                        wins_add += 1 if won else 0
+                        deaths_add += int(m["deaths"] or 0)
+                        if won:
+                            hinfo = get_hero_info_by_id(m["hero_id"])
+                            if hinfo["name"] in COURIER_HEROES:
+                                curr_prog = merge_heroes_for_diff(curr_prog, int(m_diff or 1), {hinfo["name"]})
+                        new_by_match.setdefault(int(m["match_id"]), []).append((s32, m))
 
-                    card_payload = _build_match_card_payload(name, eff_diff, p_stats)
-                    rarity = get_damage_rarity(card_payload["hero_damage"])
-                    png_bytes = await render_match_report_card(card_payload)
-
-                    mention = f" (<@{discord_id}>)" if discord_id > 0 else ""
-                    if rarity["stars"] >= 4:
-                        header_prefix = "👑 УНИКАЛЬНЫЙ РЕКОРД УРОНА! "
-                    elif rarity["stars"] == 3:
-                        header_prefix = "🔥 ЭПИЧЕСКИЙ УРОН! "
-                    elif rarity["stars"] == 2:
-                        header_prefix = "✨ РЕДКИЙ УРОН! "
-                    else:
-                        header_prefix = "🤡 "
-
-                    embed_col = (
-                        discord.Color.from_rgb(*rarity["accent"])
-                        if rarity["stars"] >= 2
-                        else (discord.Color.green() if won else discord.Color.red())
+                    await _save_event_matches_to_db(db, fresh)
+                    await db.execute(
+                        """
+                        UPDATE players SET
+                            last_match_id = MAX(last_match_id, ?),
+                            matches = matches + ?,
+                            wins = wins + ?,
+                            deaths = deaths + ?,
+                            progress_by_diff = ?
+                        WHERE steam32 = ?
+                        """,
+                        (newest_mid, len(fresh), wins_add, deaths_add, curr_prog, s32),
                     )
+                    await db.commit()
+
+                await asyncio.sleep(0.25 if OPENDOTA_API_KEY else 0.6)
+
+            if not new_by_match:
+                return
+
+            await propagate_shared_match_difficulties()
+
+            match_details_cache: dict[int, dict[int, dict]] = {}
+            for mid in sorted(new_by_match.keys()):
+                match_details_cache[mid] = await fetch_and_store_full_match_details(mid, session=session)
+                await asyncio.sleep(0.3)
+
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur_pl = await db.execute("SELECT steam32, persona_name, max_diff FROM players WHERE steam32 > 0")
+            player_meta = {int(r[0]): (r[1] or f"Игрок #{r[0]}", int(r[2] or 1)) for r in await cur_pl.fetchall()}
+
+            cur_da = await db.execute(
+                "SELECT discord_id, discord_name, steam32, dm_friends_notify, hide_in_public FROM discord_accounts"
+            )
+            da_rows = await cur_da.fetchall()
+
+            cur_gs = await db.execute(
+                "SELECT guild_id, report_channel_id, public_scope, public_filter, group_party, admin_discord_id FROM guild_settings"
+            )
+            guild_cfgs = await cur_gs.fetchall()
+
+            cur_gm = await db.execute("SELECT guild_id, discord_id FROM guild_members")
+            guild_members_map: dict[int, set[int]] = {}
+            for gid, uid in await cur_gm.fetchall():
+                guild_members_map.setdefault(int(gid), set()).add(int(uid))
+
+            cur_uf = await db.execute("SELECT owner_discord_id, friend_steam32, custom_name FROM user_friends")
+            owner_friends_map: dict[int, dict[int, str]] = {}
+            for oid, fs32, cname in await cur_uf.fetchall():
+                owner_friends_map.setdefault(int(oid), {})[int(fs32)] = cname or ""
+
+            cur_ann = await db.execute("SELECT match_id, target_key FROM announced_targets")
+            announced_set = {(int(r[0]), str(r[1])) for r in await cur_ann.fetchall()}
+
+        steam32_to_discord: dict[int, tuple[int, str, int]] = {}
+        dm_subscribers: list[int] = []
+        for uid, dname, s32, dm_opt, hide_opt in da_rows:
+            uid, s32 = int(uid), int(s32 or 0)
+            if s32 > 0:
+                steam32_to_discord[s32] = (uid, dname or f"User {uid}", int(hide_opt or 0))
+            if int(dm_opt or 0) == 1:
+                dm_subscribers.append(uid)
+
+        # --- 1. ДОСТАВКА В ОБЩИЕ КАНАЛЫ СЕРВЕРОВ (СТРОГО ПО /settings) ---
+        for gid, ch_id, scope, p_filter, group_party, admin_uid in guild_cfgs:
+            gid, ch_id = int(gid), int(ch_id or 0)
+            if ch_id <= 0 or scope == "off":
+                continue
+            channel = self.get_channel(ch_id)
+            if not channel:
+                continue
+
+            g_uids = guild_members_map.get(gid, set())
+            allowed_s32: set[int] = set()
+            for s32, (uid, _, hide_pub) in steam32_to_discord.items():
+                if uid in g_uids and hide_pub == 0:
+                    allowed_s32.add(s32)
+
+            if scope == "members_and_admin_friends" and int(admin_uid or 0) > 0:
+                for fs32 in owner_friends_map.get(int(admin_uid), {}).keys():
+                    d_info = steam32_to_discord.get(fs32)
+                    if d_info and d_info[2] == 1:
+                        continue
+                    allowed_s32.add(fs32)
+
+            if not allowed_s32:
+                continue
+
+            for mid, player_entries in sorted(new_by_match.items()):
+                details_map = match_details_cache.get(mid, {})
+                eligible_cards: list[tuple[int, int | None, dict]] = []
+
+                for s32, base_m in player_entries:
+                    if s32 not in allowed_s32:
+                        continue
+                    if (mid, f"guild:{gid}:{s32}") in announced_set:
+                        continue
+
+                    p_stats = details_map.get(s32) or base_m
+                    d_info = steam32_to_discord.get(s32)
+                    p_name = d_info[1] if d_info else player_meta.get(s32, (f"Игрок #{s32}", 1))[0]
+                    mention_uid = d_info[0] if (d_info and d_info[0] in g_uids) else None
+                    eff_diff = player_meta.get(s32, ("", 1))[1]
+
+                    card = _build_match_card_payload(p_name, eff_diff, p_stats)
+                    if not matches_public_filter(p_filter, card["won"], eff_diff, card["hero_damage"]):
+                        continue
+                    eligible_cards.append((s32, mention_uid, card))
+
+                if not eligible_cards:
+                    continue
+
+                if int(group_party) == 1 and len(eligible_cards) >= 2 and (mid, f"guild_party:{gid}") not in announced_set:
+                    cards_only = [c for _, _, c in eligible_cards]
+                    won_flag = any(c["won"] for c in cards_only)
+                    max_d = max(c["difficulty"] for c in cards_only)
+                    dur = max(c["duration"] for c in cards_only)
+                    top_dmg = max(c["hero_damage"] for c in cards_only)
+                    top_rar = get_damage_rarity(top_dmg)
+
+                    png_bytes = await render_party_report_card(cards_only, mid, dur, won_flag, max_d)
+                    mentions = [f"<@{u}>" for _, u, _ in eligible_cards if u]
+                    m_txt = f"Участники: {', '.join(mentions)} • " if mentions else ""
+                    prefix = f"🔥 {top_rar['title']}! " if top_rar["stars"] >= 3 else "🎪 "
                     embed = discord.Embed(
-                        title=f"{header_prefix}Забег завершён — {'Победа! 🎉' if won else 'Поражение 💀'}",
-                        description=f"Игрок: **{name}**{mention} • Герой: **{card_payload['hero_name']}** • Сложность: `{DIFFICULTIES.get(eff_diff, 'Клоун')}`",
-                        color=embed_col,
+                        title=f"{prefix}Совместный забег ({len(cards_only)} игр.) — {'Победа! 🎉' if won_flag else 'Поражение 💀'}",
+                        description=f"{m_txt}Сложность: `{DIFFICULTIES.get(max_d, 'Клоун')}`",
+                        color=discord.Color.from_rgb(*top_rar["accent"]) if top_rar["stars"] >= 2 else (discord.Color.green() if won_flag else discord.Color.red()),
                     )
-                    fname = f"report_{mid}_{steam32}.png"
+                    fname = f"party_{mid}_{gid}.png"
                     embed.set_image(url=f"attachment://{fname}")
-                    embed.set_footer(text=f"Match ID: {mid} • {rarity['title']}")
-
-                    for ch in channels:
+                    embed.set_footer(text=f"Match ID: {mid} • Склеено в 1 пост")
+                    try:
+                        await channel.send(embed=embed, file=discord.File(io.BytesIO(png_bytes), filename=fname))
+                        async with aiosqlite.connect(DB_PATH) as db:
+                            await db.execute(
+                                "INSERT OR IGNORE INTO announced_targets (match_id, target_key) VALUES (?, ?)",
+                                (mid, f"guild_party:{gid}"),
+                            )
+                            announced_set.add((mid, f"guild_party:{gid}"))
+                            for s32, _, _ in eligible_cards:
+                                await db.execute(
+                                    "INSERT OR IGNORE INTO announced_targets (match_id, target_key) VALUES (?, ?)",
+                                    (mid, f"guild:{gid}:{s32}"),
+                                )
+                                announced_set.add((mid, f"guild:{gid}:{s32}"))
+                            await db.commit()
+                    except Exception:
+                        pass
+                else:
+                    for s32, mention_uid, card in eligible_cards:
+                        rarity = get_damage_rarity(card["hero_damage"])
+                        png_bytes = await render_match_report_card(card)
+                        mention = f" (<@{mention_uid}>)" if mention_uid else ""
+                        if rarity["stars"] >= 4:
+                            header_prefix = "👑 УНИКАЛЬНЫЙ РЕКОРД УРОНА! "
+                        elif rarity["stars"] == 3:
+                            header_prefix = "🔥 ЭПИЧЕСКИЙ УРОН! "
+                        elif rarity["stars"] == 2:
+                            header_prefix = "✨ РЕДКИЙ УРОН! "
+                        else:
+                            header_prefix = "🤡 "
+                        embed = discord.Embed(
+                            title=f"{header_prefix}Забег завершён — {'Победа! 🎉' if card['won'] else 'Поражение 💀'}",
+                            description=f"Игрок: **{card['player_name']}**{mention} • Герой: **{card['hero_name']}** • Сложность: `{DIFFICULTIES.get(card['difficulty'], 'Клоун')}`",
+                            color=discord.Color.from_rgb(*rarity["accent"]) if rarity["stars"] >= 2 else (discord.Color.green() if card["won"] else discord.Color.red()),
+                        )
+                        fname = f"report_{mid}_{s32}.png"
+                        embed.set_image(url=f"attachment://{fname}")
+                        embed.set_footer(text=f"Match ID: {mid} • {rarity['title']}")
                         try:
-                            file = discord.File(io.BytesIO(png_bytes), filename=fname)
-                            await ch.send(embed=embed, file=file)
+                            await channel.send(embed=embed, file=discord.File(io.BytesIO(png_bytes), filename=fname))
+                            async with aiosqlite.connect(DB_PATH) as db:
+                                await db.execute(
+                                    "INSERT OR IGNORE INTO announced_targets (match_id, target_key) VALUES (?, ?)",
+                                    (mid, f"guild:{gid}:{s32}"),
+                                )
+                                await db.commit()
+                            announced_set.add((mid, f"guild:{gid}:{s32}"))
                         except Exception:
                             pass
+
+        # --- 2. ЛИЧНЫЕ УВЕДОМЛЕНИЯ В ЛС (СТРОГО ПО ЛИЧНЫМ ДРУЗЬЯМ ПОДПИСЧИКА) ---
+        for owner_uid in dm_subscribers:
+            my_friends = owner_friends_map.get(owner_uid, {})
+            if not my_friends:
+                continue
+
+            dm_user = self.get_user(owner_uid)
+            if dm_user is None:
+                try:
+                    dm_user = await self.fetch_user(owner_uid)
+                except Exception:
+                    continue
+
+            for mid, player_entries in sorted(new_by_match.items()):
+                details_map = match_details_cache.get(mid, {})
+                for s32, base_m in player_entries:
+                    if s32 not in my_friends:
+                        continue
+                    tkey = f"dm:{owner_uid}:{s32}"
+                    if (mid, tkey) in announced_set:
+                        continue
+
+                    p_stats = details_map.get(s32) or base_m
+                    custom_nm = my_friends[s32]
+                    base_nm, eff_diff = player_meta.get(s32, (f"Друг #{s32}", 1))
+                    disp_nm = custom_nm or base_nm
+
+                    card = _build_match_card_payload(disp_nm, eff_diff, p_stats)
+                    rarity = get_damage_rarity(card["hero_damage"])
+                    png_bytes = await render_match_report_card(card)
+
+                    prefix = f"🔥 {rarity['title']}! " if rarity["stars"] >= 3 else "📩 "
+                    embed = discord.Embed(
+                        title=f"{prefix}Твой друг завершил забег — {'Победа! 🎉' if card['won'] else 'Поражение 💀'}",
+                        description=f"Друг: **{disp_nm}** • Герой: **{card['hero_name']}** • Сложность: `{DIFFICULTIES.get(eff_diff, 'Клоун')}`",
+                        color=discord.Color.from_rgb(*rarity["accent"]) if rarity["stars"] >= 2 else (discord.Color.green() if card["won"] else discord.Color.red()),
+                    )
+                    fname = f"dm_{mid}_{s32}.png"
+                    embed.set_image(url=f"attachment://{fname}")
+                    embed.set_footer(text=f"Match ID: {mid} • Личное уведомление по твоему списку друзей")
+
+                    try:
+                        await dm_user.send(embed=embed, file=discord.File(io.BytesIO(png_bytes), filename=fname))
+                        async with aiosqlite.connect(DB_PATH) as db:
+                            await db.execute(
+                                "INSERT OR IGNORE INTO announced_targets (match_id, target_key) VALUES (?, ?)",
+                                (mid, tkey),
+                            )
+                            await db.commit()
+                        announced_set.add((mid, tkey))
+                    except discord.Forbidden:
+                        break
+                    except Exception:
+                        pass
 
     @poll_dota_matches.before_loop
     async def before_poll(self):
@@ -2234,35 +3098,74 @@ bot = BalaganBot()
 @bot.tree.command(name="setup", description="Установить главный пульт «Балаган Безумия» в этот канал")
 @app_commands.checks.has_permissions(manage_channels=True)
 async def setup_hub(interaction: discord.Interaction):
+    await ensure_discord_account(interaction.user, interaction.guild_id)
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             """
-            INSERT INTO config (guild_id, report_channel_id)
-            VALUES (?, ?)
-            ON CONFLICT(guild_id) DO UPDATE SET report_channel_id = excluded.report_channel_id
+            INSERT INTO guild_settings (guild_id, report_channel_id, public_scope, public_filter, group_party, admin_discord_id)
+            VALUES (?, ?, 'members', 'all', 1, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                report_channel_id = excluded.report_channel_id,
+                admin_discord_id = CASE WHEN guild_settings.admin_discord_id = 0 THEN excluded.admin_discord_id ELSE guild_settings.admin_discord_id END
             """,
-            (interaction.guild_id, interaction.channel_id),
+            (interaction.guild_id, interaction.channel_id, interaction.user.id),
         )
         await db.commit()
 
     embed = discord.Embed(
         title="🎪 Балаган Безумия — Центр управления",
         description=(
-            "Визуальные билды с онлайн-статистикой предметов, все 21 рецепт реликвий, "
-            "29 героев (20 доступно + 9 Глава 2), прогресс друзей и внутриигровые отчёты матчей."
+            "Визуальные билды с онлайн-статистикой предметов, **персональный тир-лист сувениров (S/A/B)** для каждого героя, "
+            "все 21 рецепт реликвий, 29 героев (20 доступно + 9 Глава 2), прогресс по каждой сложности и отчёты матчей.\n\n"
+            "• Админы могут настроить общий чат и антиспам-фильтры командой **`/settings`**."
         ),
         color=discord.Color.from_rgb(245, 158, 11),
     )
     embed.set_thumbnail(url=HUB_BANNER)
     await interaction.channel.send(embed=embed, view=MainHubView())
-    await interaction.response.send_message("✅ Пульт установлен! Закрепи это сообщение в канале.", ephemeral=True)
+    await interaction.response.send_message(
+        "✅ Пульт установлен! Закрепи сообщение в канале. Настроить автоотчёты сервера можно через **`/settings`**.",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="settings", description="Настроить автоотчёты и антиспам общего канала (только для админов)")
+@app_commands.checks.has_permissions(manage_channels=True)
+async def guild_settings_cmd(interaction: discord.Interaction):
+    if not interaction.guild_id:
+        await interaction.response.send_message("Эта команда работает только на сервере.", ephemeral=True)
+        return
+
+    await ensure_discord_account(interaction.user, interaction.guild_id)
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT report_channel_id, public_scope, public_filter, group_party, admin_discord_id FROM guild_settings WHERE guild_id = ?",
+            (interaction.guild_id,),
+        )
+        row = await cur.fetchone()
+        if not row:
+            ch_id, scope, p_filter, g_party, adm_id = interaction.channel_id, "members", "all", 1, interaction.user.id
+            await db.execute(
+                """
+                INSERT INTO guild_settings (guild_id, report_channel_id, public_scope, public_filter, group_party, admin_discord_id)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (interaction.guild_id, ch_id, scope, p_filter, g_party, adm_id),
+            )
+            await db.commit()
+        else:
+            ch_id, scope, p_filter, g_party, adm_id = row
+
+    view = GuildSettingsView(interaction.guild_id, int(ch_id or 0), scope, p_filter, int(g_party), int(adm_id or interaction.user.id))
+    await interaction.response.send_message(embed=view.build_embed(), view=view, ephemeral=True)
 
 
 @setup_hub.error
-async def setup_hub_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+@guild_settings_cmd.error
+async def admin_cmd_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
     if isinstance(error, app_commands.MissingPermissions):
         await interaction.response.send_message(
-            "❌ Для установки пульта нужны права **«Управлять каналами»**.",
+            "❌ Эта команда доступна только администрации (нужны права **«Управлять каналами»**).",
             ephemeral=True,
         )
     else:
